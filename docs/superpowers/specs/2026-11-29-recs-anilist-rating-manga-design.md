@@ -33,7 +33,7 @@ Date: 2026-11-29. Status: approved (user, 2026-11-29: "lets implement with manga
 
 - "Not interested" / hide buttons and filters on the For you page.
 - Manga downloads, MangaDex login, syncing manga progress or scores to
-  AniList/MAL, manga recommendations, right-to-left paged mode.
+  AniList/MAL, manga recommendations, a right-to-left option for Pages mode.
 - Adult content anywhere (the app already never lists adult anime; manga
   follows: MangaDex `contentRating` safe + suggestive only).
 
@@ -216,7 +216,8 @@ with fixture JSON; the network part is a thin wrapper.
   page INTEGER, title TEXT, cover_url TEXT, updated_at INTEGER)`.
 - API responses cached in `api_cache` under `mangadex:` keys (lists 1 h,
   title/feed 6 h; at-home responses not cached).
-- Setting: `manga_language` (default `en`), `manga_data_saver` (default off).
+- Settings: `manga_language` (default `en`), `manga_data_saver` (default off),
+  `manga_reader_mode` (`pages` default, or `scroll`).
 
 **UI**
 - Sidebar: "Manga" (icon `book-open`) between Calendar and Downloads →
@@ -228,12 +229,27 @@ with fixture JSON; the network part is a thin wrapper.
   status, year, tags, description; "Read" / "Continue ch. N"; chapter list
   (number, title, group, date), newest-read marked. Language picker writes
   `manga_language`.
-- **Reader** (`Route::MangaReader { manga_id, chapter_id }`): vertical
-  continuous scroll fitted to width (max 900 px, centred), pages loaded
-  lazily with ~3 pages of lookahead, the next chapter prefetched near the end.
-  Top bar: back, "Ch. N — title", prev/next chapter, data-saver toggle.
-  Keys: ↓/↑/Space scroll, ←/→ previous/next chapter, Esc back.
-  Progress (chapter + page) saved as the user scrolls (debounced).
+- **Reader** (`Route::MangaReader { manga_id, chapter_id }`). Two modes,
+  set by `manga_reader_mode` (user, 2026-11-29: page flipper is the default,
+  scrolling is optional):
+  - **Pages (default):** one page at a time, fitted to the window (contain),
+    centred on a dark background. Next page: click/tap the right half, →,
+    Space, PageDown, or scroll wheel down. Previous: left half, ←, PageUp,
+    wheel up. Past the last page goes to the next readable chapter (a brief
+    "Chapter N" interstitial page), before the first goes to the previous
+    chapter's last page. Page counter "3 / 24" in the top bar. Preload the
+    next 3 and previous 1 pages; prefetch the next chapter's `at_home` when
+    within 3 pages of the end. *(Builder call: left-to-right controls; a
+    right-to-left option is a later addition.)*
+  - **Scroll (optional):** vertical continuous scroll fitted to width (max
+    900 px, centred), lazy pages with ~3 pages of lookahead, next chapter
+    prefetched near the end. ↓/↑/Space scroll, ←/→ previous/next chapter.
+  - Top bar (both modes): back, "Ch. N — title", page counter (Pages mode),
+    prev/next chapter, a Pages/Scroll toggle, and a data-saver toggle. Esc
+    goes back. Both toggles write their settings and apply immediately,
+    keeping the current page.
+  - Progress (chapter + page) saved on every page change (Pages) or
+    debounced as the user scrolls (Scroll), and on leave.
 
 ## Constraints
 

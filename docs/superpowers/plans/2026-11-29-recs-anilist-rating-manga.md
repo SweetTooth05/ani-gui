@@ -195,7 +195,7 @@
 ### Task M2: Storage, caching and settings
 
 **Files:**
-- Modify: `src/db.rs` (`SCHEMA_V5`, progress CRUD, settings keys), `src/model.rs` (`Settings.manga_language: String` default `"en"`, `Settings.manga_data_saver: bool` default false), create `src/manga.rs` (cached fetchers)
+- Modify: `src/db.rs` (`SCHEMA_V5`, progress CRUD, settings keys), `src/model.rs` (`Settings.manga_language: String` default `"en"`, `Settings.manga_data_saver: bool` default false, `Settings.manga_reader_mode: ReaderMode` default `ReaderMode::Pages`, `pub enum ReaderMode { Pages, Scroll }` stored as `"pages"`/`"scroll"`), create `src/manga.rs` (cached fetchers)
 
 **Interfaces:**
 - Produces:
@@ -237,12 +237,13 @@
 **Interfaces:**
 - Consumes: `mangadex::{at_home, fetch_page, retry_after_fetch_failure}`, `manga::chapters` (for prev/next), `Db::save_manga_progress`, settings `manga_data_saver`, `images` decode (`images::decode_render_image` or the loader's in-memory path; add a `pub fn load_bytes_cached(url, fetch: impl FnOnce() -> Result<Vec<u8>>)` to `images.rs` if the loader can't take a custom fetcher).
 - Produces: `pub struct MangaReader` with `pub fn new(manga_id: String, chapter_id: String, root, cx) -> Self`.
-- [ ] **Step 1:** Vertical list of pages fitted to width (max 900 px, centred), each page a placeholder of its last known aspect (default 1:1.42) until loaded; load pages within 3 of the viewport; at the last 3 pages prefetch the next chapter's `at_home`.
+- [ ] **Step 1 (Pages mode, the default):** one page at a time, contain-fit, centred on a dark background. Next: right-half click, →, Space, PageDown, wheel down; previous: left-half click, ←, PageUp, wheel up. Past the last page → a "Chapter N" interstitial, then the next readable chapter; before the first → previous chapter's last page. Preload next 3 / previous 1 pages; prefetch next chapter's `at_home` within 3 pages of the end. Pure tests for `pub(crate) fn step(pos: PagePos, delta: i32, pages: u32, has_prev: bool, has_next: bool) -> Step` with `struct PagePos { page: u32 }` and `enum Step { Page(u32), Interstitial, NextChapter, PrevChapterLast, Stay }`: `step_within_chapter` (page 2 of 10, +1 → Page(3)), `step_past_end` (last page +1 → Interstitial; Interstitial +1 → NextChapter; no next → Stay), `step_before_start` (page 0, −1 with prev → PrevChapterLast; without → Stay).
+- [ ] **Step 1b (Scroll mode, optional):** vertical list of pages fitted to width (max 900 px, centred), each page a placeholder of its last known aspect (default 1:1.42) until loaded; load pages within 3 of the viewport; at the last 3 pages prefetch the next chapter's `at_home`. ↓/↑/Space scroll by 90 % viewport, ←/→ prev/next chapter.
 - [ ] **Step 2:** Failure path per Review Focus 4: on page fetch error call `retry_after_fetch_failure`; `RefreshServer` → new `at_home` and retry that page once; `GiveUp` → page shows "Couldn't load this page" + Retry.
-- [ ] **Step 3:** Top bar: back, "Ch. N — title", prev/next chapter (disabled at ends, skipping unreadable chapters), data-saver toggle (writes setting, reloads). Keys: ↓/↑/Space scroll by 90 % viewport, ←/→ prev/next chapter, Esc back.
-- [ ] **Step 4:** Progress: save `{chapter_id, chapter, page}` debounced 1 s on scroll and on leave.
+- [ ] **Step 3:** Top bar (both modes): back, "Ch. N — title", page counter "3 / 24" (Pages), prev/next chapter (disabled at ends, skipping unreadable chapters), Pages/Scroll toggle (writes `manga_reader_mode`, keeps the current page), data-saver toggle (writes setting, reloads keeping the page). Esc back.
+- [ ] **Step 4:** Progress: save `{chapter_id, chapter, page}` on every page change (Pages), debounced 1 s on scroll (Scroll), and on leave.
 - [ ] **Step 5:** Pure test `pub(crate) fn neighbours(chapters: &[Chapter], current: &str) -> (Option<String>, Option<String>)` skipping unreadable ones. Build/clippy/test; `cargo run`, open a popular manga, read two pages (manual check noted in the commit body). Commit `ui: manga reader`.
-- [ ] **Step 6:** `CHANGELOG.md` Unreleased + `README.md` features line + `docs/manga.md` (source: MangaDex, languages, data saver, limits, no adult content). Commit `docs: manga`.
+- [ ] **Step 6:** `CHANGELOG.md` Unreleased + `README.md` features line + `docs/manga.md` (source: MangaDex, Pages vs Scroll, keys, languages, data saver, limits, no adult content). Commit `docs: manga`.
 
 ---
 
