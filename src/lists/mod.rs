@@ -42,7 +42,9 @@ pub fn builtin_client_id(service: Service) -> Option<&'static str> {
         Service::Mal => option_env!("ANI_GUI_MAL_CLIENT_ID")
             .map(str::trim)
             .filter(|s| !s.is_empty()),
-        Service::AniList => None,
+        Service::AniList => option_env!("ANI_GUI_ANILIST_CLIENT_ID")
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     }
 }
 
@@ -640,6 +642,21 @@ pub fn connect_anilist(client_id: &str, token: &str) -> Result<String> {
     Ok(name)
 }
 
+/// One-click AniList sign-in using the build's client ID and the loopback
+/// redirect listener. Blocks until the browser finishes (or `cancel` is set),
+/// then imports the list; returns the user name.
+pub fn connect_anilist_loopback(cancel: Arc<AtomicBool>) -> Result<String> {
+    let client_id = builtin_client_id(Service::AniList)
+        .ok_or_else(|| anyhow!("This build has no AniList client ID"))?;
+    let _ = lists()?;
+    let listener = oauth::bind()?;
+    let state = oauth::new_state()?;
+    let url = anilist_sync::authorize_url_with_state(client_id, &state)?;
+    oauth::open_browser(&url)?;
+    let token = oauth::wait_for_token(listener, &state, &cancel, oauth::WAIT_FOR)?;
+    connect_anilist(client_id, &token)
+}
+
 /// Forgets the account: its token, imported entries and queued pushes.
 pub fn disconnect(service: Service) -> Result<()> {
     let lists = lists()?;
@@ -856,5 +873,12 @@ mod tests {
         assert_eq!(effective_client_id("   ", Some(" builtin ")), "builtin");
         assert_eq!(effective_client_id("", None), "");
         assert_eq!(effective_client_id("custom", None), "custom");
+    }
+
+    #[test]
+    fn builtin_anilist_id_empty_in_tests() {
+        assert_eq!(builtin_client_id(Service::AniList), None);
+        let err = connect_anilist_loopback(Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert_eq!(err.to_string(), "This build has no AniList client ID");
     }
 }

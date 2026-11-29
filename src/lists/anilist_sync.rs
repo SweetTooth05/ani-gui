@@ -47,6 +47,12 @@ pub fn authorize_url(client_id: &str) -> Result<String> {
     ))
 }
 
+/// The loopback flow: includes `state` so the loopback listener can check the redirect.
+pub fn authorize_url_with_state(client_id: &str, state: &str) -> Result<String> {
+    let base = authorize_url(client_id)?;
+    Ok(format!("{base}&state={}", oauth::encode(state)))
+}
+
 /// The pasted token, trimmed, if it looks like one (a JWT: base64url
 /// segments separated by dots).
 pub fn token_shape(pasted: &str) -> Option<&str> {
@@ -253,6 +259,19 @@ mod tests {
         for bad in ["", "abc", "12&response_type=code", "1 2"] {
             assert!(authorize_url(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn authorize_url_has_token_and_state() {
+        let state = "S1+a/b&c=d";
+        let url = authorize_url_with_state("42", state).unwrap();
+        assert!(url.contains("response_type=token"), "{url}");
+        assert!(url.contains("client_id=42"), "{url}");
+        assert!(
+            url.contains(&format!("state={}", oauth::encode(state))),
+            "{url}"
+        );
+        assert!(authorize_url_with_state("not-a-number", "S1").is_err());
     }
 
     #[test]
