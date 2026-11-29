@@ -417,7 +417,7 @@ pub enum Event {
     /// Accounts or list data changed.
     Changed,
     /// The final episode of this show was just marked on a list.
-    Finished { title: String },
+    Finished { anilist_id: i64, title: String },
     /// A service rejected its token; the account is now disconnected.
     AuthLost(Service),
 }
@@ -521,8 +521,8 @@ pub fn progress_saved(p: &Progress) {
                         }
                         lists.report(*service, result);
                     }
-                    if let Some(title) = outcome.finished {
-                        lists.emit(Event::Finished { title });
+                    if let Some((anilist_id, title)) = outcome.finished {
+                        lists.emit(Event::Finished { anilist_id, title });
                     }
                 }
                 Err(err) => eprintln!("ani-gui: updating lists: {err:#}"),
