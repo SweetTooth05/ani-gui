@@ -185,13 +185,13 @@ pub enum TokenCallback {
 /// Only `GET /callback` (no query) returns `Relay`, and only `GET /callback/token?…`
 /// carrying `expected_state` once returns `Token` or `Denied`.
 pub fn parse_token_callback(head: &str, expected_state: &str) -> TokenCallback {
-    parse_token_callback_inner(head, expected_state, false)
+    parse_token_callback_inner(head, expected_state, None)
 }
 
 fn parse_token_callback_inner(
     head: &str,
     expected_state: &str,
-    allow_missing_state: bool,
+    relay_nonce: Option<&str>,
 ) -> TokenCallback {
     let Some(line) = head.split("\r\n").next() else {
         return TokenCallback::Invalid;
@@ -224,6 +224,7 @@ fn parse_token_callback_inner(
     let mut state = None;
     let mut token = None;
     let mut error = None;
+    let mut relay = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let Some(value) = decode(value) else {
@@ -233,6 +234,7 @@ fn parse_token_callback_inner(
             "state" => &mut state,
             "access_token" => &mut token,
             "error" => &mut error,
+            "relay" => &mut relay,
             _ => continue,
         };
         // A repeated parameter is ambiguous: refuse rather than guess.
@@ -240,10 +242,17 @@ fn parse_token_callback_inner(
             return TokenCallback::Invalid;
         }
     }
-    match state {
-        Some(state) if same(&state, expected_state) => {}
-        None if allow_missing_state => {}
-        _ => return TokenCallback::Invalid,
+    // Our state proves the redirect belongs to this sign-in. If AniList
+    // leaves it out, the one-time code from the relay page we served stands
+    // in for it: other web pages can't read that page, so they can't forge
+    // a token request of their own.
+    let trusted = match (&state, relay_nonce, &relay) {
+        (Some(state), _, _) => same(state, expected_state),
+        (None, Some(nonce), Some(relay)) => same(relay, nonce),
+        _ => false,
+    };
+    if !trusted {
+        return TokenCallback::Invalid;
     }
     match (token, error) {
         (Some(token), None)
@@ -309,7 +318,7 @@ pub fn wait_for_code(
 }
 
 /// Serves requests on `listener` for an implicit-grant token: `/callback`
-/// replies with [`RELAY_HTML`] to forward the URL fragment to `/callback/token`,
+/// replies with the relay page ([`relay_html`]) to forward the URL fragment to `/callback/token`,
 /// which delivers the access token. Gives up after `timeout`, when `cancel` is
 /// set, or when the user denies access.
 pub fn wait_for_token(
@@ -320,6 +329,7 @@ pub fn wait_for_token(
 ) -> Result<String> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
+    let nonce = random_unreserved(32)?;
     let mut relayed = false;
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -329,7 +339,7 @@ pub fn wait_for_token(
             bail!("Sign-in timed out. Try connecting again.");
         }
         match listener.accept() {
-            Ok((stream, _)) => match handle_token(stream, state, &mut relayed) {
+            Ok((stream, _)) => match handle_token(stream, state, &nonce, &mut relayed) {
                 Some(Ok(token)) => return Ok(token),
                 Some(Err(err)) => return Err(err),
                 None => {}
@@ -369,28 +379,24 @@ fn handle(mut stream: TcpStream, state: &str) -> Option<Result<String>> {
     }
 }
 
-fn is_token_path(head: &str) -> bool {
-    let Some(target) = head.split("\r\n").next().and_then(|l| l.split(' ').nth(1)) else {
-        return false;
-    };
-    target.split_once('?').map_or(target, |(p, _)| p) == TOKEN_REDIRECT_PATH
-}
-
 /// Answers one connection for the implicit-grant flow. Some(..) ends the wait.
-fn handle_token(mut stream: TcpStream, state: &str, relayed: &mut bool) -> Option<Result<String>> {
+fn handle_token(
+    mut stream: TcpStream,
+    state: &str,
+    nonce: &str,
+    relayed: &mut bool,
+) -> Option<Result<String>> {
     let head = read_head(&mut stream)?;
-    let callback = if *relayed {
-        parse_token_callback_inner(&head, state, true)
-    } else {
-        parse_token_callback(&head, state)
-    };
+    let callback = parse_token_callback_inner(&head, state, relayed.then_some(nonce));
+    let relay_page;
     let (status, extra_headers, body) = match &callback {
         TokenCallback::Relay => {
             *relayed = true;
+            relay_page = relay_html(nonce);
             (
                 "200 OK",
                 "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'\r\n",
-                RELAY_HTML,
+                relay_page.as_str(),
             )
         }
         TokenCallback::Token(_) => {
@@ -401,12 +407,7 @@ fn handle_token(mut stream: TcpStream, state: &str, relayed: &mut bool) -> Optio
             *relayed = false;
             ("200 OK", "", PAGE_DENIED)
         }
-        TokenCallback::Invalid => {
-            if is_token_path(&head) {
-                *relayed = false;
-            }
-            ("400 Bad Request", "", PAGE_INVALID)
-        }
+        TokenCallback::Invalid => ("400 Bad Request", "", PAGE_INVALID),
         TokenCallback::NotFound => ("404 Not Found", "", PAGE_NOT_FOUND),
     };
     let reply = format!(
@@ -446,9 +447,16 @@ fn read_head(stream: &mut TcpStream) -> Option<String> {
 }
 
 // Static pages: nothing from the request is ever echoed back.
-const RELAY_HTML: &str = "<!doctype html><meta charset=utf-8><title>ani-gui</title>\
-    <p>Finishing sign-in…</p>\
-    <script>location.replace('/callback/token?' + location.hash.slice(1));</script>";
+/// The page `/callback` serves: forwards the URL fragment (where AniList
+/// puts the token) to `/callback/token`, with this sign-in's one-time code.
+/// `nonce` is ours (unreserved characters only), never request data.
+fn relay_html(nonce: &str) -> String {
+    format!(
+        "<!doctype html><meta charset=utf-8><title>ani-gui</title>\
+         <p>Finishing sign-in…</p>\
+         <script>location.replace('/callback/token?relay={nonce}&' + location.hash.slice(1));</script>"
+    )
+}
 const PAGE_DONE: &str = "<!doctype html><meta charset=utf-8><title>ani-gui</title>\
     <body style=\"font-family:sans-serif;background:#0e1018;color:#eef0f6;padding:48px\">\
     <h1>You're signed in</h1><p>You can close this tab and go back to ani-gui.</p>";
@@ -766,14 +774,29 @@ mod tests {
             let relay = send(port, &get("/callback"));
             // A browser favicon request in between doesn't consume the relay.
             let icon = send(port, &get("/favicon.ico"));
-            // First /callback/token after Relay is accepted even if AniList omitted state.
-            let ok = send(port, &get("/callback/token?access_token=stateless_tok"));
-            (before, relay, icon, ok)
+            // Without state, a token needs the relay page's one-time code.
+            let nonce = relay
+                .split("relay=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .unwrap()
+                .to_string();
+            let forged = send(port, &get("/callback/token?access_token=evil"));
+            let wrong = send(port, &get("/callback/token?access_token=evil&relay=WRONG"));
+            let ok = send(
+                port,
+                &get(&format!(
+                    "/callback/token?relay={nonce}&access_token=stateless_tok"
+                )),
+            );
+            (before, relay, icon, ok, forged, wrong)
         });
         let token = wait_for_token(listener, "S1", &cancel, Duration::from_secs(20)).unwrap();
         assert_eq!(token, "stateless_tok");
-        let (before, relay, icon, ok) = client.join().unwrap();
+        let (before, relay, icon, ok, forged, wrong) = client.join().unwrap();
         assert!(before.starts_with("HTTP/1.1 400"), "{before}");
+        assert!(forged.starts_with("HTTP/1.1 400"), "{forged}");
+        assert!(wrong.starts_with("HTTP/1.1 400"), "{wrong}");
         assert!(relay.starts_with("HTTP/1.1 200"), "{relay}");
         assert!(icon.starts_with("HTTP/1.1 404"), "{icon}");
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
