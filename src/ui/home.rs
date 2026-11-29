@@ -4,14 +4,16 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
-    AnyElement, App, AsyncApp, Context, FontWeight, IntoElement, ScrollHandle, SharedString, Task,
-    WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    AnyElement, App, AsyncApp, Context, FontWeight, IntoElement, ScrollHandle, SharedString,
+    Subscription, Task, WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*,
+    px, relative,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::app::{AppState, PlayRequest, Root, Route, ShowRef};
 use crate::db::{self, Db, lock};
 use crate::model::{AniListMedia, Mode, Settings, ShowRecord, ShowSummary};
+use crate::ui::accounts;
 use crate::ui::calendar::local_offset;
 use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::image::{remote_image, rounded_image, shimmer};
@@ -26,7 +28,7 @@ use crate::ui::view_models::{
 use crate::{allanime, catalog, history, paths};
 
 const SNAPSHOT_KEY: &str = "home:snapshot";
-const FOR_YOU_SEEDS: usize = 5;
+const FOR_YOU_ROW_LIMIT: usize = 20;
 const HERO_H: f32 = 480.;
 /// About three lines of the hero's 560 px synopsis.
 const HERO_SYNOPSIS_CHARS: usize = 200;
@@ -185,6 +187,7 @@ pub struct HomePage {
     /// A refresh has finished since the page opened.
     refreshed: bool,
     refresh_task: Option<Task<()>>,
+    for_you_task: Option<Task<()>>,
     hero_play_task: Option<Task<()>>,
     /// Play/open in flight, with what the hero's Play button says meanwhile.
     action: Option<(Task<()>, SharedString)>,
@@ -192,6 +195,7 @@ pub struct HomePage {
     history_misses: Arc<Mutex<HashSet<(Mode, String)>>>,
     scroll: ScrollHandle,
     rows: [ScrollHandle; 3],
+    _lists_changed: Option<Subscription>,
 }
 
 impl HomePage {
@@ -214,12 +218,15 @@ impl HomePage {
             display_gen: crate::model::display_generation(),
             refreshed: false,
             refresh_task: None,
+            for_you_task: None,
             hero_play_task: None,
             action: None,
             history_misses: Arc::default(),
             scroll: ScrollHandle::new(),
             rows: Default::default(),
+            _lists_changed: None,
         };
+        page.ensure_lists_observer(cx);
         if let Some(data) = snapshot
             && !data.is_empty()
         {
@@ -229,9 +236,46 @@ impl HomePage {
         page
     }
 
+    /// Subscribes to list changes once `accounts::start` has run (which happens
+    /// right after the initial HomePage is constructed).
+    fn ensure_lists_observer(&mut self, cx: &mut Context<Self>) {
+        if self._lists_changed.is_none() {
+            self._lists_changed =
+                accounts::observe(cx, |page: &mut Self, cx| page.reload_for_you(cx));
+        }
+    }
+
+    /// Recomputes the For you row when synced lists or ratings change.
+    fn reload_for_you(&mut self, cx: &mut Context<Self>) {
+        let Some(db) = cx.try_global::<AppState>().map(|s| s.db.clone()) else {
+            return;
+        };
+        let cw_seeds = continue_watching_seeds(&self.data.continue_items);
+        self.for_you_task = Some(cx.spawn(async move |this, cx| {
+            let for_you = cx
+                .background_spawn(async move { for_you_row(&db, &cw_seeds) })
+                .await;
+            this.update(cx, |page, cx| {
+                page.for_you_task = None;
+                if page.data.for_you != for_you {
+                    let mut next = page.data.clone();
+                    next.for_you = for_you;
+                    if let Some(db) = cx.try_global::<AppState>().map(|s| s.db.clone()) {
+                        let snap = next.clone();
+                        cx.background_spawn(async move { save_snapshot(&db, &snap) })
+                            .detach();
+                    }
+                    page.set_data(next, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
     /// Shows cached content immediately (when available) and refreshes in the
     /// background, running trending and Continue Watching concurrently.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lists_observer(cx);
         if self.refresh_task.is_some() {
             return;
         }
@@ -286,12 +330,8 @@ impl HomePage {
                 let data = cx
                     .background_spawn(async move {
                         let t2 = Instant::now();
-                        let seeds: Vec<i64> = continue_items
-                            .iter()
-                            .filter_map(|i| i.media.as_ref().map(|m| m.id))
-                            .take(FOR_YOU_SEEDS)
-                            .collect();
-                        let for_you = catalog::for_you(&db_final, &seeds);
+                        let cw_seeds = continue_watching_seeds(&continue_items);
+                        let for_you = for_you_row(&db_final, &cw_seeds);
                         crate::app::trace_span("home.load.for_you", t2.elapsed());
                         let data = HomeData {
                             continue_items,
@@ -916,6 +956,7 @@ pub fn skeleton() -> AnyElement {
 
 impl Render for HomePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_lists_observer(cx);
         let trace_start = crate::app::trace_enabled().then(Instant::now);
         let display_gen = crate::model::display_generation();
         if display_gen != self.display_gen {
@@ -1103,12 +1144,8 @@ fn load(db: &Mutex<Db>, mode: Mode, misses: &Mutex<HashSet<(Mode, String)>>) -> 
         (continue_items, trending)
     });
     let t2 = Instant::now();
-    let seeds: Vec<i64> = continue_items
-        .iter()
-        .filter_map(|i| i.media.as_ref().map(|m| m.id))
-        .take(FOR_YOU_SEEDS)
-        .collect();
-    let for_you = catalog::for_you(db, &seeds);
+    let cw_seeds = continue_watching_seeds(&continue_items);
+    let for_you = for_you_row(db, &cw_seeds);
     crate::app::trace_span("home.load.for_you", t2.elapsed());
     let data = HomeData {
         continue_items,
@@ -1117,6 +1154,30 @@ fn load(db: &Mutex<Db>, mode: Mode, misses: &Mutex<HashSet<(Mode, String)>>) -> 
     };
     save_snapshot(db, &data);
     data
+}
+
+pub(crate) fn continue_watching_seeds(items: &[ContinueItem]) -> Vec<(i64, String)> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let media = item.media.as_ref()?;
+            let title = media_title(media);
+            let title = if title.is_empty() {
+                item.title.clone()
+            } else {
+                title.to_string()
+            };
+            Some((media.id, title))
+        })
+        .collect()
+}
+
+fn for_you_row(db: &Mutex<Db>, cw_seeds: &[(i64, String)]) -> Vec<AniListMedia> {
+    catalog::recommendations(db, cw_seeds)
+        .into_iter()
+        .take(FOR_YOU_ROW_LIMIT)
+        .map(|r| r.media)
+        .collect()
 }
 
 fn hero_play(

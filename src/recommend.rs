@@ -2,7 +2,6 @@
 //! MyAnimeList/AniList entries (falling back to Continue Watching), derives a
 //! genre/tag taste profile, and ranks AniList recommendation-graph candidates
 //! with a quality prior and per-seed diversity decay.
-#![allow(dead_code)]
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};

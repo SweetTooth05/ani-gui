@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -32,10 +32,6 @@ const SCHEDULE_GQL: &str = "query ($page: Int, $from: Int, $to: Int) { \
     Page(page: $page, perPage: 50) { pageInfo { hasNextPage } \
     airingSchedules(airingAt_greater: $from, airingAt_lesser: $to, sort: TIME) { \
     episode airingAt media { ...card } } } }";
-
-const RECOMMENDATIONS_GQL: &str = "query ($ids: [Int]) { Page(perPage: 50) { \
-    media(id_in: $ids, type: ANIME) { id recommendations(sort: RATING_DESC, perPage: 10) { \
-    nodes { mediaRecommendation { ...card } } } } } }";
 
 const GRAPH_GQL: &str = "query ($ids: [Int]) { Page(perPage: 25) { \
     media(id_in: $ids, type: ANIME) { id recommendations(sort: RATING_DESC, perPage: 15) { \
@@ -257,32 +253,6 @@ pub fn parse_schedule(v: &Value) -> (Vec<Airing>, bool) {
     )
 }
 
-/// Recommendations of each seed (in `seeds` order, best rated first),
-/// de-duplicated and without the seeds themselves.
-pub fn parse_recommendations(v: &Value, seeds: &[i64]) -> Vec<AniListMedia> {
-    let mut media: Vec<&Value> = v["data"]["Page"]["media"]
-        .as_array()
-        .map(|m| m.iter().collect())
-        .unwrap_or_default();
-    media.sort_by_key(|m| {
-        seeds
-            .iter()
-            .position(|&id| Some(id) == m["id"].as_i64())
-            .unwrap_or(usize::MAX)
-    });
-
-    let mut seen: HashSet<i64> = seeds.iter().copied().collect();
-    media
-        .iter()
-        .filter_map(|m| m["recommendations"]["nodes"].as_array())
-        .flatten()
-        .map(|node| &node["mediaRecommendation"])
-        .filter(|rec| is_listable(rec))
-        .map(parse_media)
-        .filter(|rec| seen.insert(rec.id))
-        .collect()
-}
-
 /// A media object that is not marked adult.
 fn is_listable(media: &Value) -> bool {
     media.is_object() && media["isAdult"].as_bool() != Some(true)
@@ -340,15 +310,6 @@ pub fn schedule(from_ts: i64, to_ts: i64) -> Result<Vec<Airing>> {
     Ok(all)
 }
 
-pub fn recommendations(ids: &[i64]) -> Result<Vec<AniListMedia>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ids = &ids[..ids.len().min(50)];
-    let v = query(RECOMMENDATIONS_GQL, json!({ "ids": ids }))?;
-    Ok(parse_recommendations(&v, ids))
-}
-
 fn parse_tag_ranks(v: &Value) -> Vec<(String, u8)> {
     v.as_array()
         .map(|tags| {
@@ -400,7 +361,6 @@ pub fn parse_graph(v: &Value) -> Vec<recommend::Edge> {
 }
 
 /// Recommendation graph for `ids`, queried in batches of at most `MAX_SEEDS` (25).
-#[allow(dead_code)]
 pub fn recommendation_graph(ids: &[i64]) -> Result<Vec<recommend::Edge>> {
     let mut all = Vec::new();
     for chunk in ids.chunks(recommend::MAX_SEEDS) {
@@ -434,7 +394,6 @@ pub fn parse_traits(v: &Value) -> HashMap<i64, recommend::MediaTraits> {
 }
 
 /// Genres and tag ranks for up to 50 media ids, in one plain GraphQL request.
-#[allow(dead_code)]
 pub fn traits(ids: &[i64]) -> Result<HashMap<i64, recommend::MediaTraits>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
@@ -862,21 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn recommendations_dedupe_and_exclude_seeds() {
-        let rec = |id: i64| json!({ "mediaRecommendation": { "id": id, "title": { "romaji": format!("t{id}") } } });
-        let v = json!({ "data": { "Page": { "media": [
-            { "id": 2, "recommendations": { "nodes": [rec(30), rec(1), rec(10)] } },
-            { "id": 1, "recommendations": { "nodes": [rec(10), { "mediaRecommendation": null }, rec(20)] } }
-        ] } } });
-        let ids: Vec<i64> = parse_recommendations(&v, &[1, 2])
-            .iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(ids, [10, 20, 30]);
-    }
-
-    #[test]
-    fn schedule_and_recommendations_skip_adult() {
+    fn schedule_skips_adult() {
         assert!(CARD_FRAGMENT.contains("isAdult"));
         let (items, _) = parse_schedule(&json!({ "data": { "Page": { "airingSchedules": [
             { "episode": 1, "airingAt": 10, "media": { "id": 1, "isAdult": true } },
@@ -885,17 +830,6 @@ mod tests {
         ] } } }));
         let ids: Vec<i64> = items.iter().map(|a| a.media.id).collect();
         assert_eq!(ids, [2, 3]);
-
-        let rec =
-            |id: i64, adult: bool| json!({ "mediaRecommendation": { "id": id, "isAdult": adult } });
-        let v = json!({ "data": { "Page": { "media": [
-            { "id": 1, "recommendations": { "nodes": [rec(10, true), rec(20, false)] } }
-        ] } } });
-        let ids: Vec<i64> = parse_recommendations(&v, &[1])
-            .iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(ids, [20]);
     }
 
     #[test]

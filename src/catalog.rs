@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -6,7 +7,8 @@ use serde::de::DeserializeOwned;
 
 use crate::db::{self, Db, lock};
 use crate::model::{Airing, AniListMedia, Mode, ShowSummary};
-use crate::{allanime, anilist};
+use crate::recommend::{self, Recommendation, Seed};
+use crate::{allanime, anilist, lists};
 
 const TTL_SECS: i64 = 6 * 60 * 60;
 const EPISODES_TTL_SECS: i64 = 15 * 60;
@@ -95,15 +97,57 @@ pub fn cards(db: &Mutex<Db>, ids: &[i64]) -> Vec<AniListMedia> {
     .unwrap_or_default()
 }
 
-pub fn for_you(db: &Mutex<Db>, seed_ids: &[i64]) -> Vec<AniListMedia> {
-    if seed_ids.is_empty() {
+/// Score-aware recommendations from the user's lists and Continue Watching,
+/// cached in `api_cache` under a key that changes whenever seed weights shift.
+pub fn recommendations(db: &Mutex<Db>, continue_watching: &[(i64, String)]) -> Vec<Recommendation> {
+    let entries = lists::my_list(db).unwrap_or_else(|err| {
+        eprintln!("ani-gui: reading lists for recommendations: {err:#}");
+        Vec::new()
+    });
+    let seeds = recommend::seeds(&entries, continue_watching);
+    if seeds.is_empty() {
         return Vec::new();
     }
-    let ids: Vec<String> = seed_ids.iter().map(i64::to_string).collect();
-    cached(db, &format!("{ANILIST_KEY}:recs:{}", ids.join(",")), || {
-        anilist::recommendations(seed_ids)
+    let listed: HashSet<i64> = entries.iter().map(|e| e.anilist_id).collect();
+    let key = format!("anilist:recs2:{}", recs_key(&seeds));
+    let mut recs = cached(db, &key, || {
+        let seed_ids: Vec<i64> = seeds.iter().map(|s| s.id).collect();
+        let edges = anilist::recommendation_graph(&seed_ids)?;
+        let mean = recommend::user_mean(&entries);
+        let trait_ids = recommend::trait_seed_ids(&entries, mean);
+        let traits = if trait_ids.is_empty() {
+            HashMap::new()
+        } else {
+            let ids_key: Vec<String> = trait_ids.iter().map(i64::to_string).collect();
+            cached(db, &format!("anilist:traits:{}", ids_key.join(",")), || {
+                anilist::traits(&trait_ids)
+            })
+            .unwrap_or_default()
+        };
+        let profile = recommend::profile(&entries, mean, &traits);
+        Ok(recommend::rank(
+            &seeds,
+            &edges,
+            &profile,
+            &listed,
+            recommend::FOR_YOU_LIMIT,
+        ))
     })
-    .unwrap_or_default()
+    .unwrap_or_default();
+    recs.retain(|r| !listed.contains(&r.media.id));
+    recs
+}
+
+fn recs_key(seeds: &[Seed]) -> String {
+    seeds
+        .iter()
+        .map(|s| {
+            let rounded = (s.weight * 10.0).round() / 10.0;
+            let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+            format!("{}:{rounded:.1}", s.id)
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The AllAnime show for an AniList entry: checks the local `shows` table and
@@ -401,5 +445,20 @@ mod tests {
             cache_peek::<Vec<String>>(&db, &episodes_key("s1", Mode::Sub)),
             Some(vec!["1".to_string(), "2".to_string()])
         );
+    }
+
+    #[test]
+    fn recs_key_changes_with_scores() {
+        let seed = |id: i64, weight: f32| crate::recommend::Seed {
+            id,
+            weight,
+            title: format!("S{id}"),
+            score: Some(8.0),
+        };
+        let a = vec![seed(1, 0.8), seed(2, -0.4)];
+        let same = vec![seed(1, 0.8), seed(2, -0.4)];
+        let changed = vec![seed(1, 1.0), seed(2, -0.4)];
+        assert_eq!(recs_key(&a), recs_key(&same));
+        assert_ne!(recs_key(&a), recs_key(&changed));
     }
 }
