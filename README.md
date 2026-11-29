@@ -10,13 +10,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="license: GPL-3.0"></a>
 </p>
 
-A native desktop app for watching anime on Linux, macOS and Windows, built in
-Rust with [GPUI](https://www.gpui.rs/). It browses AllAnime and AniList, plays
-episodes inside its own window through libmpv, and uses
+A native desktop app for watching anime and reading manga on Linux, macOS and
+Windows, built in Rust with [GPUI](https://www.gpui.rs/). It browses AllAnime,
+AniList and MangaDex, plays episodes inside its own window through libmpv,
+reads manga in page-flip or scroll mode, and uses
 [ani-cli](https://github.com/pystardust/ani-cli) to find streams. Because
 ani-cli does the stream extraction, ani-gui keeps working as ani-cli updates.
 
 **Docs:** [Features and player keys](docs/features.md) ·
+[Reading manga](docs/manga.md) ·
 [Install guide](docs/install.md) (updates, uninstalling, macOS, Windows) ·
 [MyAnimeList and AniList](docs/accounts.md) ·
 [Where your data lives](docs/data.md) ·
