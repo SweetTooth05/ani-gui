@@ -1,8 +1,6 @@
 //! MangaDex API client: manga search/listing, title details, chapter feeds,
 //! at-home page servers, rate limiting, and at-home fetch reports.
 
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex, mpsc};
 use std::thread;

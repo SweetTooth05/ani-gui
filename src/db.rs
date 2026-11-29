@@ -333,7 +333,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    #[allow(dead_code)]
     pub fn save_manga_progress(&self, p: &MangaProgress) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO manga_progress
@@ -359,7 +358,6 @@ impl Db {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn manga_progress(&self, manga_id: &str) -> Result<Option<MangaProgress>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT manga_id, chapter_id, chapter, page, title, cover_url, updated_at
@@ -370,7 +368,6 @@ impl Db {
             .optional()?)
     }
 
-    #[allow(dead_code)]
     pub fn recent_manga(&self, limit: usize) -> Result<Vec<MangaProgress>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT manga_id, chapter_id, chapter, page, title, cover_url, updated_at

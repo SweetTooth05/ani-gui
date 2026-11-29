@@ -18,6 +18,7 @@ use crate::ui::components::toast::{self, Toasts};
 use crate::ui::downloads_page::DownloadsPage;
 use crate::ui::home::HomePage;
 use crate::ui::manga_page::MangaPage;
+use crate::ui::manga_reader::{self, MangaReader};
 use crate::ui::manga_title::MangaTitlePage;
 use crate::ui::my_list::MyListPage;
 use crate::ui::player_view::{self, PlayerView};
@@ -96,6 +97,7 @@ pub fn bind_keys(cx: &mut App) {
         }
     });
     player_view::bind_keys(cx);
+    manga_reader::bind_keys(cx);
     if cfg!(target_os = "linux") {
         cx.bind_keys([
             KeyBinding::new("ctrl-q", Quit, None),
@@ -219,11 +221,11 @@ enum Page {
     Calendar(Entity<CalendarPage>),
     Manga(Entity<MangaPage>),
     MangaTitle(Entity<MangaTitlePage>),
+    MangaReader(Entity<MangaReader>),
     Downloads(Entity<DownloadsPage>),
     Settings(Entity<SettingsPage>),
     Show(Entity<ShowPage>),
     Player(Entity<PlayerView>),
-    MangaPlaceholder(SharedString),
 }
 
 struct Entry {
@@ -460,7 +462,11 @@ impl Root {
             Route::MangaReader {
                 manga_id,
                 chapter_id,
-            } => Page::MangaPlaceholder(format!("Reader {manga_id} / {chapter_id}").into()),
+            } => {
+                let manga_id = manga_id.clone();
+                let chapter_id = chapter_id.clone();
+                Page::MangaReader(cx.new(|cx| MangaReader::new(manga_id, chapter_id, root, cx)))
+            }
         };
         if !matches!(
             route,
@@ -483,9 +489,17 @@ impl Root {
     /// Returns to the previous page, if any. The player saves its progress
     /// first and then calls `close_player`.
     pub fn back(&mut self, cx: &mut Context<Self>) {
-        if let Some(Page::Player(player)) = self.stack.last().map(|e| &e.page) {
-            player.clone().update(cx, |player, cx| player.leave(cx));
-            return;
+        match self.stack.last().map(|e| &e.page) {
+            Some(Page::Player(player)) => {
+                player.clone().update(cx, |player, cx| player.leave(cx));
+                return;
+            }
+            Some(Page::MangaReader(reader)) => {
+                reader
+                    .clone()
+                    .update(cx, |reader, cx| reader.save_progress_now(cx));
+            }
+            _ => {}
         }
         self.pop(cx);
     }
@@ -539,11 +553,11 @@ impl Root {
             Page::Calendar(p) => p.entity_id(),
             Page::Manga(p) => p.entity_id(),
             Page::MangaTitle(p) => p.entity_id(),
+            Page::MangaReader(p) => p.entity_id(),
             Page::Downloads(p) => p.entity_id(),
             Page::Settings(p) => p.entity_id(),
             Page::Show(p) => p.entity_id(),
             Page::Player(p) => p.entity_id(),
-            Page::MangaPlaceholder(_) => return false,
         };
         current == id
     }
@@ -563,19 +577,25 @@ impl Root {
             Page::Calendar(calendar) => calendar.clone().into_any_element(),
             Page::Manga(manga) => manga.clone().into_any_element(),
             Page::MangaTitle(title) => title.clone().into_any_element(),
+            Page::MangaReader(reader) => reader.clone().into_any_element(),
             Page::Downloads(downloads) => downloads.clone().into_any_element(),
             Page::Settings(settings) => settings.clone().into_any_element(),
             Page::Show(show) => show.clone().into_any_element(),
             Page::Player(player) => player.clone().into_any_element(),
-            Page::MangaPlaceholder(detail) => placeholder("Manga", detail.to_string()),
         }
     }
 
-    /// Saves playback progress synchronously if the player is open on quit.
+    /// Saves playback or reading progress synchronously if open on quit.
     fn save_player_for_quit(&mut self, cx: &mut Context<Self>) {
         for entry in &self.stack {
-            if let Page::Player(player) = &entry.page {
-                player.update(cx, |player, _| player.save_for_quit());
+            match &entry.page {
+                Page::Player(player) => {
+                    player.update(cx, |player, _| player.save_for_quit());
+                }
+                Page::MangaReader(reader) => {
+                    reader.update(cx, |reader, cx| reader.save_progress_now(cx));
+                }
+                _ => {}
             }
         }
     }

@@ -1,7 +1,5 @@
 //! Cached MangaDex fetchers backed by `api_cache` with stale fallback.
 
-#![allow(dead_code)]
-
 use std::sync::Mutex;
 
 use anyhow::Result;
