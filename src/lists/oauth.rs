@@ -184,6 +184,7 @@ pub enum TokenCallback {
 /// Classifies a request head for AniList's implicit-grant loopback flow.
 /// Only `GET /callback` (no query) returns `Relay`, and only `GET /callback/token?…`
 /// carrying `expected_state` once returns `Token` or `Denied`.
+#[cfg(test)]
 pub fn parse_token_callback(head: &str, expected_state: &str) -> TokenCallback {
     parse_token_callback_inner(head, expected_state, None)
 }
