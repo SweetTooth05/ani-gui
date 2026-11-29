@@ -4,6 +4,7 @@ pub mod components;
 pub mod downloads_page;
 pub mod files;
 pub mod home;
+pub mod manga_page;
 pub mod metadata;
 pub mod my_list;
 pub mod player_view;

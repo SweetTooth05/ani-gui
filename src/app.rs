@@ -17,6 +17,7 @@ use crate::ui::calendar::CalendarPage;
 use crate::ui::components::toast::{self, Toasts};
 use crate::ui::downloads_page::DownloadsPage;
 use crate::ui::home::HomePage;
+use crate::ui::manga_page::MangaPage;
 use crate::ui::my_list::MyListPage;
 use crate::ui::player_view::{self, PlayerView};
 use crate::ui::search::{SearchFilter, SearchPage};
@@ -175,10 +176,17 @@ pub enum Route {
     Search,
     MyList,
     Calendar,
+    Manga,
     Downloads,
     Settings,
     Show(ShowRef),
     Player(PlayRequest),
+    MangaTitle(String),
+    #[allow(dead_code)]
+    MangaReader {
+        manga_id: String,
+        chapter_id: String,
+    },
 }
 
 /// A show to open: the AllAnime entry when known, else the AniList id the
@@ -209,10 +217,12 @@ enum Page {
     Search(Entity<SearchPage>),
     MyList(Entity<MyListPage>),
     Calendar(Entity<CalendarPage>),
+    Manga(Entity<MangaPage>),
     Downloads(Entity<DownloadsPage>),
     Settings(Entity<SettingsPage>),
     Show(Entity<ShowPage>),
     Player(Entity<PlayerView>),
+    MangaPlaceholder(SharedString),
 }
 
 struct Entry {
@@ -439,10 +449,19 @@ impl Root {
             }
             Route::MyList => Page::MyList(cx.new(|cx| MyListPage::new(root, cx))),
             Route::Calendar => Page::Calendar(cx.new(|cx| CalendarPage::new(root, cx))),
+            Route::Manga => Page::Manga(cx.new(|cx| MangaPage::new(root, cx))),
             Route::Downloads => Page::Downloads(cx.new(|cx| DownloadsPage::new(root, cx))),
             Route::Settings => Page::Settings(cx.new(SettingsPage::new)),
+            Route::MangaTitle(id) => Page::MangaPlaceholder(format!("Manga {id}").into()),
+            Route::MangaReader {
+                manga_id,
+                chapter_id,
+            } => Page::MangaPlaceholder(format!("Reader {manga_id} / {chapter_id}").into()),
         };
-        if !matches!(route, Route::Show(_) | Route::Player(_)) {
+        if !matches!(
+            route,
+            Route::Show(_) | Route::Player(_) | Route::MangaTitle(_) | Route::MangaReader { .. }
+        ) {
             self.stack.clear();
         }
         self.stack.push(Entry { route, page });
@@ -483,6 +502,7 @@ impl Root {
                 Some(Page::Home(home)) => home.update(cx, |home, cx| home.refresh(cx)),
                 Some(Page::Show(show)) => show.update(cx, |show, cx| show.reload(cx)),
                 Some(Page::MyList(list)) => list.update(cx, |list, cx| list.reload(cx)),
+                Some(Page::Manga(manga)) => manga.update(cx, |manga, cx| manga.refresh_recent(cx)),
                 Some(Page::Downloads(downloads)) => {
                     downloads.update(cx, |downloads, cx| downloads.sync(cx))
                 }
@@ -510,10 +530,12 @@ impl Root {
             Page::Search(p) => p.entity_id(),
             Page::MyList(p) => p.entity_id(),
             Page::Calendar(p) => p.entity_id(),
+            Page::Manga(p) => p.entity_id(),
             Page::Downloads(p) => p.entity_id(),
             Page::Settings(p) => p.entity_id(),
             Page::Show(p) => p.entity_id(),
             Page::Player(p) => p.entity_id(),
+            Page::MangaPlaceholder(_) => return false,
         };
         current == id
     }
@@ -531,10 +553,12 @@ impl Root {
             Page::Search(search) => search.clone().into_any_element(),
             Page::MyList(list) => list.clone().into_any_element(),
             Page::Calendar(calendar) => calendar.clone().into_any_element(),
+            Page::Manga(manga) => manga.clone().into_any_element(),
             Page::Downloads(downloads) => downloads.clone().into_any_element(),
             Page::Settings(settings) => settings.clone().into_any_element(),
             Page::Show(show) => show.clone().into_any_element(),
             Page::Player(player) => player.clone().into_any_element(),
+            Page::MangaPlaceholder(detail) => placeholder("Manga", detail.to_string()),
         }
     }
 
@@ -581,11 +605,14 @@ impl Render for Root {
         if trace_enabled() && FIRST_FRAME.set(()).is_ok() {
             trace_event("root_first_render");
         }
-        // The player draws in the dark palette whatever the theme; this
-        // runs before any page renders in this frame.
-        theme::set_stage(
-            matches!(self.phase, Phase::Ready) && matches!(self.current(), Some(Route::Player(_))),
-        );
+        // The player and manga reader draw in the dark palette whatever the
+        // theme; this runs before any page renders in this frame.
+        let full_stage = matches!(self.phase, Phase::Ready)
+            && matches!(
+                self.current(),
+                Some(Route::Player(_) | Route::MangaReader { .. })
+            );
+        theme::set_stage(full_stage);
         let body = match &self.phase {
             Phase::Starting => div()
                 .size_full()
@@ -604,7 +631,7 @@ impl Render for Root {
                 "Couldn't open your library",
                 format!("{err}\nDatabase: {}", paths::db_path().display()),
             ),
-            Phase::Ready if matches!(self.current(), Some(Route::Player(_))) => self.render_page(),
+            Phase::Ready if full_stage => self.render_page(),
             Phase::Ready => {
                 let active = self.current().cloned().unwrap_or(Route::Home);
                 div()
