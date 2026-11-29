@@ -35,10 +35,10 @@ const SCHEDULE_GQL: &str = "query ($page: Int, $from: Int, $to: Int) { \
 
 const GRAPH_GQL: &str = "query ($ids: [Int]) { Page(perPage: 25) { \
     media(id_in: $ids, type: ANIME) { id recommendations(sort: RATING_DESC, perPage: 15) { \
-    nodes { rating mediaRecommendation { ...card popularity tags { name rank } } } } } } }";
+    nodes { rating mediaRecommendation { ...card popularity tags { name rank isAdult } } } } } } }";
 
 const TRAITS_GQL: &str = "query ($ids: [Int]) { Page(perPage: 50) { \
-    media(id_in: $ids, type: ANIME) { id genres tags { name rank } } } }";
+    media(id_in: $ids, type: ANIME) { id genres tags { name rank isAdult } } } }";
 
 const SCHEDULE_MAX_PAGES: i64 = 3;
 

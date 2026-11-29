@@ -46,6 +46,8 @@ const SCROLL_MAX_W: f32 = 900.;
 const SCROLL_PAGE_GAP: f32 = 12.;
 const SCROLL_TOP_PAD: f32 = 20.;
 const DEFAULT_ASPECT: f32 = 1.42;
+/// The on-disk page cache is trimmed to this, oldest files first.
+const PAGE_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const SCROLL_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const WHEEL_COOLDOWN: Duration = Duration::from_millis(140);
 const WHEEL_PIXEL_THRESHOLD: f32 = 40.;
@@ -133,15 +135,21 @@ pub(crate) fn neighbours(chapters: &[Chapter], current: &str) -> (Option<String>
     let Some(idx) = chapters.iter().position(|c| c.id == current) else {
         return (None, None);
     };
-    let prev = chapters[..idx]
-        .iter()
-        .rev()
-        .find(|c| c.readable())
-        .map(|c| c.id.clone());
-    let next = chapters[idx + 1..]
-        .iter()
-        .find(|c| c.readable())
-        .map(|c| c.id.clone());
+    let current = &chapters[idx];
+    // The feed lists each chapter once per scanlation group: skip other
+    // groups' copies of this chapter, and among the copies of the neighbouring
+    // chapter prefer the group being read.
+    let other =
+        |c: &&Chapter| c.readable() && (current.chapter.is_none() || c.chapter != current.chapter);
+    let pick = |mut it: Box<dyn Iterator<Item = &Chapter> + '_>| -> Option<String> {
+        let first = it.next()?;
+        let same_group = std::iter::once(first)
+            .chain(it.take_while(|c| c.chapter == first.chapter))
+            .find(|c| c.group == current.group);
+        Some(same_group.unwrap_or(first).id.clone())
+    };
+    let prev = pick(Box::new(chapters[..idx].iter().rev().filter(other)));
+    let next = pick(Box::new(chapters[idx + 1..].iter().filter(other)));
     (prev, next)
 }
 
@@ -204,6 +212,9 @@ pub struct MangaReader {
     wheel_accum_y: f32,
     last_wheel_step: Option<Instant>,
     retired_images: Vec<Arc<RenderImage>>,
+    /// Title and chapter list have arrived; until then progress isn't saved
+    /// (it would carry a placeholder title and no chapter number).
+    metadata_loaded: bool,
     meta_task: Option<Task<()>>,
     chapter_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
@@ -269,9 +280,33 @@ impl MangaReader {
             prefetch_task: None,
             scroll_save_task: None,
             last_saved: None,
+            metadata_loaded: false,
         };
+        // Read saved progress first (a local lookup), so the chapter opens on
+        // the saved page however the network requests below race.
+        let saved = cx
+            .try_global::<AppState>()
+            .and_then(|s| lock(&s.db).manga_progress(&reader.manga_id).ok().flatten());
+        let target = match saved {
+            Some(p) => {
+                reader.manga_title = p.title;
+                reader.cover_url = p.cover_url;
+                if p.chapter_id == chapter_id && p.page > 0 {
+                    StartTarget::Page(p.page)
+                } else {
+                    StartTarget::FirstOrResume
+                }
+            }
+            None => StartTarget::FirstOrResume,
+        };
+        cx.on_release(Self::release).detach();
+        if let Some(s) = cx.try_global::<AppState>() {
+            let dir = s.cache_dir.join("manga_pages");
+            cx.background_spawn(async move { images::prune_dir(&dir, PAGE_CACHE_MAX_BYTES) })
+                .detach();
+        }
         reader.load_metadata(cx);
-        reader.open_chapter(chapter_id, StartTarget::FirstOrResume, cx);
+        reader.open_chapter(chapter_id, target, cx);
         reader
     }
 
@@ -279,7 +314,6 @@ impl MangaReader {
         let db = cx.try_global::<AppState>().map(|s| s.db.clone());
         let manga_id = self.manga_id.clone();
         let lang = self.language.clone();
-        let initial_chapter = self.chapter_id.clone();
         self.meta_task = Some(cx.spawn(async move |this, cx| {
             let fetched = cx
                 .background_spawn(async move {
@@ -291,39 +325,25 @@ impl MangaReader {
                         Some(db) => manga::chapters(db, &manga_id, &lang).unwrap_or_default(),
                         None => mangadex::feed(&manga_id, &lang).unwrap_or_default(),
                     };
-                    let progress = db
-                        .as_ref()
-                        .and_then(|db| lock(db).manga_progress(&manga_id).ok().flatten());
-                    (title, chapters, progress)
+                    (title, chapters)
                 })
                 .await;
             this.update(cx, |reader, cx| {
                 reader.meta_task = None;
-                let (title, chapters, progress) = fetched;
-                if let Some(m) = title {
-                    reader.manga_title = m.title;
-                    reader.cover_url = m.cover_url;
+                let (title, chapters) = fetched;
+                match title {
+                    Some(m) => {
+                        reader.manga_title = m.title;
+                        reader.cover_url = m.cover_url;
+                    }
+                    None if reader.manga_title.is_empty() => {
+                        reader.manga_title = "Manga".to_string();
+                    }
+                    None => {}
                 }
                 reader.chapters = chapters;
-                if reader.chapter_id == initial_chapter
-                    && reader.start_target == StartTarget::FirstOrResume
-                    && let Some(p) = progress
-                    && p.chapter_id == initial_chapter
-                    && p.page > 0
-                {
-                    if let ChapterState::Ready(at_home) = &reader.chapter_state {
-                        let count = at_home.page_urls(reader.data_saver).len() as u32;
-                        if count > 0 {
-                            reader.page = p.page.min(count - 1);
-                            if reader.mode == ReaderMode::Scroll {
-                                reader.pending_scroll_to_page = Some(reader.page);
-                            }
-                            reader.ensure_pages_loaded(cx);
-                        }
-                    } else {
-                        reader.start_target = StartTarget::Page(p.page);
-                    }
-                }
+                reader.metadata_loaded = true;
+                reader.last_saved = None;
                 reader.maybe_prefetch_next(cx);
                 reader.persist_progress_async(cx);
                 cx.notify();
@@ -700,6 +720,9 @@ impl MangaReader {
     }
 
     fn progress_record(&self) -> Option<MangaProgress> {
+        if !self.metadata_loaded {
+            return None;
+        }
         let count = self.page_count();
         let page = if count > 0 {
             self.page.min(count - 1)
@@ -764,6 +787,23 @@ impl MangaReader {
         self.last_saved = Some((progress.chapter_id.clone(), progress.page));
         if let Err(err) = lock(&db).save_manga_progress(&progress) {
             eprintln!("ani-gui: saving manga progress: {err:#}");
+        }
+    }
+
+    /// Frees the decoded pages' GPU textures when the reader goes away.
+    fn release(&mut self, cx: &mut App) {
+        let mut images = std::mem::take(&mut self.retired_images);
+        for (_, state) in self.pages.drain() {
+            if let PageState::Loaded { image, .. } = state {
+                images.push(image);
+            }
+        }
+        if !images.is_empty() {
+            cx.defer(move |cx| {
+                for image in images {
+                    cx.drop_image(image, None);
+                }
+            });
         }
     }
 
@@ -1518,6 +1558,33 @@ mod tests {
             Step::PrevChapterLast
         );
         assert_eq!(step(PagePos { page: 0 }, -1, 10, false, true), Step::Stay);
+    }
+
+    #[test]
+    fn neighbours_skip_other_groups_copies() {
+        let copy = |id: &str, num: &str, group: &str| Chapter {
+            chapter: Some(num.into()),
+            group: Some(group.into()),
+            ..chapter(id, 10, None)
+        };
+        let chapters = vec![
+            copy("4a", "4", "A"),
+            copy("4b", "4", "B"),
+            copy("5a", "5", "A"),
+            copy("5b", "5", "B"),
+            copy("6b", "6", "B"),
+            copy("6a", "6", "A"),
+        ];
+        // Reading group A's ch. 5: neighbours are ch. 4 and ch. 6, group A.
+        assert_eq!(
+            neighbours(&chapters, "5a"),
+            (Some("4a".into()), Some("6a".into()))
+        );
+        // Group B's ch. 4 never offers group A's ch. 4 as "next".
+        assert_eq!(neighbours(&chapters, "4b"), (None, Some("5b".into())));
+        // No copy from the same group: the first copy of the neighbour wins.
+        let lone = vec![copy("1a", "1", "A"), copy("2c", "2", "C")];
+        assert_eq!(neighbours(&lone, "1a"), (None, Some("2c".into())));
     }
 
     #[test]

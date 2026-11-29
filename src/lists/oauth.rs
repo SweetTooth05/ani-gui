@@ -380,6 +380,20 @@ fn handle(mut stream: TcpStream, state: &str) -> Option<Result<String>> {
     }
 }
 
+/// Whether the request's Host header names this listener (`localhost` or
+/// `127.0.0.1` on [`REDIRECT_PORT`]), as it does for the browser's redirect.
+fn loopback_host(head: &str) -> bool {
+    head.split("\r\n").skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("host")
+                && matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "localhost:53682" | "127.0.0.1:53682"
+                )
+        })
+    })
+}
+
 /// Answers one connection for the implicit-grant flow. Some(..) ends the wait.
 fn handle_token(
     mut stream: TcpStream,
@@ -388,7 +402,13 @@ fn handle_token(
     relayed: &mut bool,
 ) -> Option<Result<String>> {
     let head = read_head(&mut stream)?;
-    let callback = parse_token_callback_inner(&head, state, relayed.then_some(nonce));
+    // A page that rebinds its own domain to 127.0.0.1 could read the relay
+    // page's one-time code; browsers still send that domain as Host.
+    let callback = if loopback_host(&head) {
+        parse_token_callback_inner(&head, state, relayed.then_some(nonce))
+    } else {
+        TokenCallback::Invalid
+    };
     let relay_page;
     let (status, extra_headers, body) = match &callback {
         TokenCallback::Relay => {
@@ -800,6 +820,32 @@ mod tests {
         assert!(wrong.starts_with("HTTP/1.1 400"), "{wrong}");
         assert!(relay.starts_with("HTTP/1.1 200"), "{relay}");
         assert!(icon.starts_with("HTTP/1.1 404"), "{icon}");
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    }
+
+    #[test]
+    fn token_listener_checks_host() {
+        assert!(loopback_host("GET / HTTP/1.1\r\nHost: localhost:53682\r\n"));
+        assert!(loopback_host("GET / HTTP/1.1\r\nhost: 127.0.0.1:53682\r\n"));
+        assert!(!loopback_host(
+            "GET / HTTP/1.1\r\nHost: evil.example:53682\r\n"
+        ));
+        assert!(!loopback_host("GET / HTTP/1.1\r\n"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel = AtomicBool::new(false);
+        let client = thread::spawn(move || {
+            let rebound = send(
+                port,
+                "GET /callback/token?access_token=evil&state=S1 HTTP/1.1\r\nHost: evil.example:53682\r\n\r\n",
+            );
+            let ok = send(port, &get("/callback/token?access_token=good&state=S1"));
+            (rebound, ok)
+        });
+        let token = wait_for_token(listener, "S1", &cancel, Duration::from_secs(20)).unwrap();
+        assert_eq!(token, "good");
+        let (rebound, ok) = client.join().unwrap();
+        assert!(rebound.starts_with("HTTP/1.1 400"), "{rebound}");
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
     }
 

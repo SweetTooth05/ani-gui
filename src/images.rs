@@ -158,6 +158,37 @@ pub fn load_bytes_cached(
     Ok(decoded)
 }
 
+/// Deletes the oldest files in `dir` (by modification time) until the rest
+/// fit in `max_bytes`. Missing directories and unreadable entries are skipped.
+pub fn prune_dir(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 fn decode_bgra(bytes: &[u8]) -> Result<image::RgbaImage> {
     let mut rgba = image::load_from_memory(bytes)
         .context("decoding image")?
@@ -284,6 +315,28 @@ fn host(url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_dir_removes_oldest_first() {
+        let dir = std::env::temp_dir().join(format!("ani-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        for (i, name) in ["old", "mid", "new"].iter().enumerate() {
+            let path = dir.join(name);
+            fs::write(&path, vec![0u8; 100]).unwrap();
+            let f = fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(base + std::time::Duration::from_secs(i as u64 * 10))
+                .unwrap();
+        }
+        prune_dir(&dir, 250);
+        assert!(!dir.join("old").exists());
+        assert!(dir.join("mid").exists() && dir.join("new").exists());
+        prune_dir(&dir, 1000);
+        assert!(dir.join("mid").exists());
+        prune_dir(&dir.join("missing"), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cache_key_stable_and_keeps_ext() {
