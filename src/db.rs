@@ -9,6 +9,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRe
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, ToSql, params};
 
 use crate::lists::{Account, ListStatus, PendingPush, RemoteEntry, Service};
+pub use crate::model::MangaProgress;
 use crate::model::{
     DlStatus, DownloadRecord, Mode, Progress, SEEK_CHOICES, Settings, ShowRecord, ShowSummary,
     UP_NEXT_CHOICES,
@@ -142,6 +143,18 @@ CREATE INDEX IF NOT EXISTS my_list_added_at ON my_list (added_at DESC);
 CREATE INDEX IF NOT EXISTS downloads_created_at ON downloads (created_at DESC);
 ";
 
+const SCHEMA_V5: &str = "
+CREATE TABLE manga_progress (
+    manga_id TEXT PRIMARY KEY,
+    chapter_id TEXT NOT NULL,
+    chapter TEXT,
+    page INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL,
+    cover_url TEXT,
+    updated_at INTEGER NOT NULL
+);
+";
+
 const ENTRY_COLUMNS: &str = "service, remote_id, anilist_id, mal_id, status, progress, score, \
     episodes, title, cover_url, updated_at";
 
@@ -177,6 +190,7 @@ impl Db {
             (2, SCHEMA_V2),
             (3, SCHEMA_V3),
             (4, SCHEMA_V4),
+            (5, SCHEMA_V5),
         ];
         if migrations.iter().any(|&(target, _)| version < target) {
             let tx = conn.transaction()?;
@@ -316,6 +330,55 @@ impl Db {
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = stmt.query_map([limit], progress_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[allow(dead_code)]
+    pub fn save_manga_progress(&self, p: &MangaProgress) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO manga_progress
+                 (manga_id, chapter_id, chapter, page, title, cover_url, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(manga_id) DO UPDATE SET
+                 chapter_id = excluded.chapter_id,
+                 chapter = excluded.chapter,
+                 page = excluded.page,
+                 title = excluded.title,
+                 cover_url = excluded.cover_url,
+                 updated_at = excluded.updated_at",
+        )?;
+        stmt.execute(params![
+            p.manga_id,
+            p.chapter_id,
+            p.chapter,
+            p.page,
+            p.title,
+            p.cover_url,
+            p.updated_at,
+        ])?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn manga_progress(&self, manga_id: &str) -> Result<Option<MangaProgress>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT manga_id, chapter_id, chapter, page, title, cover_url, updated_at
+             FROM manga_progress WHERE manga_id = ?1",
+        )?;
+        Ok(stmt
+            .query_row([manga_id], manga_progress_from_row)
+            .optional()?)
+    }
+
+    #[allow(dead_code)]
+    pub fn recent_manga(&self, limit: usize) -> Result<Vec<MangaProgress>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT manga_id, chapter_id, chapter, page, title, cover_url, updated_at
+             FROM manga_progress
+             ORDER BY updated_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map([limit], manga_progress_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -914,6 +977,18 @@ fn progress_from_row(r: &Row<'_>) -> rusqlite::Result<Progress> {
     })
 }
 
+fn manga_progress_from_row(r: &Row<'_>) -> rusqlite::Result<MangaProgress> {
+    Ok(MangaProgress {
+        manga_id: r.get(0)?,
+        chapter_id: r.get(1)?,
+        chapter: r.get(2)?,
+        page: r.get(3)?,
+        title: r.get(4)?,
+        cover_url: r.get(5)?,
+        updated_at: r.get(6)?,
+    })
+}
+
 fn insert_list_entry(conn: &Connection, e: &RemoteEntry) -> Result<()> {
     conn.execute(
         &format!(
@@ -1039,6 +1114,12 @@ fn setting_entries(s: &Settings) -> Result<Vec<(&'static str, String)>> {
         ("up_next_secs", s.up_next_secs.to_string()),
         ("seek_secs", s.seek_secs.to_string()),
         ("keep_awake", flag(s.keep_awake)),
+        ("manga_language", s.manga_language.clone()),
+        ("manga_data_saver", flag(s.manga_data_saver)),
+        (
+            "manga_reader_mode",
+            s.manga_reader_mode.as_str().to_string(),
+        ),
     ])
 }
 
@@ -1075,6 +1156,9 @@ fn apply_setting(s: &mut Settings, key: &str, value: String) {
         "up_next_secs" => set_choice(&mut s.up_next_secs, &value, &UP_NEXT_CHOICES),
         "seek_secs" => set_choice(&mut s.seek_secs, &value, &SEEK_CHOICES),
         "keep_awake" => set(&mut s.keep_awake, &value),
+        "manga_language" if !value.is_empty() => s.manga_language = value,
+        "manga_data_saver" => set(&mut s.manga_data_saver, &value),
+        "manga_reader_mode" => set(&mut s.manga_reader_mode, &value),
         _ => {}
     }
 }
@@ -1108,7 +1192,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         for table in [
             "shows",
             "progress",
@@ -1122,6 +1206,7 @@ mod tests {
             "list_id_map",
             "list_pending",
             "list_rating_prompts",
+            "manga_progress",
         ] {
             let n: i64 = db
                 .conn
@@ -1166,7 +1251,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         assert_eq!(db.my_list().unwrap(), ["a"]);
         db.set_provider_title("a", "Frieren").unwrap();
         assert_eq!(
@@ -1196,7 +1281,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         assert_eq!(db.my_list().unwrap(), ["a"]);
         assert_eq!(
             db.get_provider_title("a").unwrap().as_deref(),
@@ -1228,7 +1313,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         assert_eq!(db.my_list().unwrap(), ["a"]);
     }
 
@@ -1780,6 +1865,9 @@ mod tests {
             up_next_secs: 10,
             seek_secs: 30,
             keep_awake: false,
+            manga_language: "ja".into(),
+            manga_data_saver: true,
+            manga_reader_mode: crate::model::ReaderMode::Scroll,
         };
         db.save_settings(&custom).unwrap();
         assert_eq!(db.load_settings().unwrap(), custom);
@@ -1797,6 +1885,107 @@ mod tests {
         assert_eq!(loaded.theme, crate::model::Theme::Night);
         assert_eq!(loaded.seek_secs, 10);
         assert!(loaded.keep_awake);
+    }
+
+    #[test]
+    fn migrate_v4_to_v5_keeps_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        conn.execute_batch(SCHEMA_V3).unwrap();
+        conn.execute_batch(SCHEMA_V4).unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute(
+            "INSERT INTO my_list (show_id, added_at) VALUES ('a', 1)",
+            [],
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let version: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+        assert_eq!(db.my_list().unwrap(), ["a"]);
+        assert_eq!(db.manga_progress("m1").unwrap(), None);
+    }
+
+    #[test]
+    fn manga_progress_roundtrip_and_recent_order() {
+        let db = db();
+        assert_eq!(db.manga_progress("m1").unwrap(), None);
+        assert!(db.recent_manga(10).unwrap().is_empty());
+
+        let first = MangaProgress {
+            manga_id: "m1".into(),
+            chapter_id: "ch1".into(),
+            chapter: Some("1".into()),
+            page: 4,
+            title: "Frieren".into(),
+            cover_url: Some("https://uploads.mangadex.org/covers/m1/c1.jpg.512.jpg".into()),
+            updated_at: 100,
+        };
+        let second = MangaProgress {
+            manga_id: "m2".into(),
+            chapter_id: "ch10".into(),
+            chapter: Some("10".into()),
+            page: 0,
+            title: "Dungeon Meshi".into(),
+            cover_url: None,
+            updated_at: 200,
+        };
+        db.save_manga_progress(&first).unwrap();
+        db.save_manga_progress(&second).unwrap();
+        assert_eq!(db.manga_progress("m1").unwrap(), Some(first.clone()));
+        assert_eq!(db.recent_manga(10).unwrap(), vec![second.clone(), first]);
+
+        // Updating m1 bumps it to the front.
+        let updated = MangaProgress {
+            manga_id: "m1".into(),
+            chapter_id: "ch2".into(),
+            chapter: Some("2".into()),
+            page: 12,
+            title: "Frieren".into(),
+            cover_url: Some("https://uploads.mangadex.org/covers/m1/c1.jpg.512.jpg".into()),
+            updated_at: 300,
+        };
+        db.save_manga_progress(&updated).unwrap();
+        assert_eq!(db.manga_progress("m1").unwrap(), Some(updated.clone()));
+        assert_eq!(db.recent_manga(10).unwrap(), vec![updated.clone(), second]);
+        assert_eq!(db.recent_manga(1).unwrap(), vec![updated]);
+    }
+
+    #[test]
+    fn settings_manga_keys_roundtrip() {
+        let db = db();
+        let defaults = db.load_settings().unwrap();
+        assert_eq!(defaults.manga_language, "en");
+        assert!(!defaults.manga_data_saver);
+        assert_eq!(defaults.manga_reader_mode, crate::model::ReaderMode::Pages);
+
+        let custom = Settings {
+            manga_language: "es-la".into(),
+            manga_data_saver: true,
+            manga_reader_mode: crate::model::ReaderMode::Scroll,
+            ..Settings::default()
+        };
+        db.save_settings(&custom).unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.manga_language, "es-la");
+        assert!(loaded.manga_data_saver);
+        assert_eq!(loaded.manga_reader_mode, crate::model::ReaderMode::Scroll);
+
+        // Invalid reader mode falls back to default (Pages).
+        db.conn
+            .execute(
+                "UPDATE settings SET value = 'invalid' WHERE key = 'manga_reader_mode'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            db.load_settings().unwrap().manga_reader_mode,
+            crate::model::ReaderMode::Pages
+        );
     }
 
     #[test]

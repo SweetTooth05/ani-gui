@@ -207,6 +207,17 @@ pub struct Progress {
     pub updated_at: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MangaProgress {
+    pub manga_id: String,
+    pub chapter_id: String,
+    pub chapter: Option<String>,
+    pub page: u32,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub updated_at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShowRecord {
     pub summary: ShowSummary,
@@ -280,6 +291,7 @@ macro_rules! choice {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $name { $($variant,)+ }
 
+        #[allow(dead_code)]
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$variant,)+];
 
@@ -363,6 +375,21 @@ choice!(
     }
 );
 
+choice!(
+    /// How the manga reader displays pages: one page at a time or continuous scroll.
+    ReaderMode {
+        Pages = "pages", "Pages";
+        Scroll = "scroll", "Scroll";
+    }
+);
+
+#[allow(clippy::derivable_impls)]
+impl Default for ReaderMode {
+    fn default() -> Self {
+        ReaderMode::Pages
+    }
+}
+
 /// Seconds the "Up next" card counts down before autoplaying.
 pub const UP_NEXT_CHOICES: [u32; 4] = [3, 5, 10, 15];
 /// Seconds the player's skip buttons and arrow keys jump.
@@ -395,6 +422,12 @@ pub struct Settings {
     pub seek_secs: u32,
     /// Keep the screen from blanking while a video plays.
     pub keep_awake: bool,
+    /// Preferred translated language for MangaDex chapters (e.g. `"en"`).
+    pub manga_language: String,
+    /// Request compressed data-saver manga pages from MangaDex at-home.
+    pub manga_data_saver: bool,
+    /// Manga reader layout: single-page flipper (default) or vertical scroll.
+    pub manga_reader_mode: ReaderMode,
 }
 
 impl Default for Settings {
@@ -417,6 +450,9 @@ impl Default for Settings {
             up_next_secs: 5,
             seek_secs: 10,
             keep_awake: true,
+            manga_language: "en".to_string(),
+            manga_data_saver: false,
+            manga_reader_mode: ReaderMode::Pages,
         }
     }
 }
@@ -532,6 +568,11 @@ mod tests {
         for preset in BrowsePreset::ALL {
             assert_eq!(preset.as_str().parse::<BrowsePreset>().ok(), Some(*preset));
         }
+        for mode in ReaderMode::ALL {
+            assert_eq!(mode.as_str().parse::<ReaderMode>().ok(), Some(*mode));
+            assert!(!mode.label().is_empty());
+        }
+        assert_eq!(ReaderMode::default(), ReaderMode::Pages);
         assert_eq!("my-list".parse::<StartPage>().ok(), Some(StartPage::MyList));
         assert!("Night".parse::<Theme>().is_err());
     }
