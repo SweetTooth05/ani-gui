@@ -3,6 +3,7 @@ pub mod calendar;
 pub mod components;
 pub mod downloads_page;
 pub mod files;
+pub mod for_you;
 pub mod home;
 pub mod metadata;
 pub mod my_list;

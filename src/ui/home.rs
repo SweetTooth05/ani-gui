@@ -4,9 +4,9 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
-    AnyElement, App, AsyncApp, Context, FontWeight, IntoElement, ScrollHandle, SharedString,
-    Subscription, Task, WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*,
-    px, relative,
+    AnyElement, App, AsyncApp, Context, ElementId, FontWeight, IntoElement, ScrollHandle,
+    SharedString, Subscription, Task, WeakEntity, Window, div, linear_color_stop, linear_gradient,
+    point, prelude::*, px, relative,
 };
 use serde::{Deserialize, Serialize};
 
@@ -807,6 +807,7 @@ impl HomePage {
         title: &'static str,
         items: &[PrecomputedPoster],
         scroll: &ScrollHandle,
+        see_all: Option<Route>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (start, end, leading_w, trailing_w) =
@@ -842,7 +843,84 @@ impl HomePage {
         if trailing_w > 0. {
             children.push(horizontal_spacer(trailing_w));
         }
-        row(id, title, scroll, children).into_any_element()
+        let Some(route) = see_all else {
+            return row(id, title, scroll, children).into_any_element();
+        };
+        let pager = |label: &'static str, dir: f32| {
+            let scroll = scroll.clone();
+            div()
+                .id(ElementId::Name(format!("{id}-{label}").into()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(32.))
+                .rounded_full()
+                .text_size(px(20.))
+                .text_color(theme::text_dim())
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::ghost_hover()).text_color(theme::text()))
+                .child(label)
+                .on_click(move |_, window, _| {
+                    let page = scroll.bounds().size.width * 0.8;
+                    let max = scroll.max_offset().width;
+                    let offset = scroll.offset();
+                    let x = (offset.x - page * dir).clamp(-max, px(0.));
+                    scroll.set_offset(point(x, offset.y));
+                    window.refresh();
+                })
+        };
+        let mut strip = div()
+            .id(ElementId::Name(id.into()))
+            .flex()
+            .gap(px(18.))
+            .px(theme::gutter())
+            .pb(px(4.))
+            .overflow_x_scroll()
+            .track_scroll(scroll)
+            .children(children);
+        strip.style().restrict_scroll_to_axis = Some(true);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(theme::gutter())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .font_family(theme::DISPLAY_FONT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(theme::SECTION))
+                                    .text_color(theme::text())
+                                    .child(title),
+                            )
+                            .child(
+                                button(SharedString::from(format!("{id}-see-all")), "See all")
+                                    .kind(ButtonKind::Ghost)
+                                    .compact()
+                                    .on_click(cx.listener(move |page, _, _, cx| {
+                                        page.navigate(route.clone(), cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(pager("‹", -1.))
+                            .child(pager("›", 1.)),
+                    ),
+            )
+            .child(strip)
+            .into_any_element()
     }
 
     fn continue_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1029,6 +1107,7 @@ impl Render for HomePage {
                     "For you",
                     &self.precomputed.for_you_cards,
                     &self.rows[1],
+                    Some(Route::ForYou),
                     cx,
                 ));
             }
@@ -1038,6 +1117,7 @@ impl Render for HomePage {
                     "Trending now",
                     &self.precomputed.trending_cards,
                     &self.rows[2],
+                    None,
                     cx,
                 ));
             }
@@ -1168,6 +1248,42 @@ pub(crate) fn continue_watching_seeds(items: &[ContinueItem]) -> Vec<(i64, Strin
                 title.to_string()
             };
             Some((media.id, title))
+        })
+        .collect()
+}
+
+/// Continue Watching `(anilist_id, title)` seeds from Home's cached snapshot,
+/// falling back to recent local progress rows with an AniList id.
+pub(crate) fn cached_continue_seeds(db: &Mutex<Db>) -> Vec<(i64, String)> {
+    let db = lock(db);
+    if let Some(snap) = read_snapshot_db(&db)
+        && !snap.continue_items.is_empty()
+    {
+        return continue_watching_seeds(&snap.continue_items);
+    }
+    let Ok(progress) = db.recent_progress(20) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    progress
+        .into_iter()
+        .filter_map(|p| {
+            let show = db.get_show(&p.show_id).ok()??;
+            let id = show
+                .media
+                .as_ref()
+                .map(|m| m.id)
+                .or(show.summary.anilist_id)?;
+            if !seen.insert(id) {
+                return None;
+            }
+            let title = show
+                .media
+                .as_ref()
+                .map(|m| media_title(m).to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| show.summary.display_title().to_string());
+            Some((id, title))
         })
         .collect()
 }
