@@ -4,14 +4,16 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
-    AnyElement, App, AsyncApp, Context, FontWeight, IntoElement, ScrollHandle, SharedString, Task,
-    WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    AnyElement, App, AsyncApp, Context, ElementId, FontWeight, IntoElement, ScrollHandle,
+    SharedString, Subscription, Task, WeakEntity, Window, div, linear_color_stop, linear_gradient,
+    point, prelude::*, px, relative,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::app::{AppState, PlayRequest, Root, Route, ShowRef};
 use crate::db::{self, Db, lock};
 use crate::model::{AniListMedia, Mode, Settings, ShowRecord, ShowSummary};
+use crate::ui::accounts;
 use crate::ui::calendar::local_offset;
 use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::image::{remote_image, rounded_image, shimmer};
@@ -26,7 +28,7 @@ use crate::ui::view_models::{
 use crate::{allanime, catalog, history, paths};
 
 const SNAPSHOT_KEY: &str = "home:snapshot";
-const FOR_YOU_SEEDS: usize = 5;
+const FOR_YOU_ROW_LIMIT: usize = 20;
 const HERO_H: f32 = 480.;
 /// About three lines of the hero's 560 px synopsis.
 const HERO_SYNOPSIS_CHARS: usize = 200;
@@ -185,6 +187,7 @@ pub struct HomePage {
     /// A refresh has finished since the page opened.
     refreshed: bool,
     refresh_task: Option<Task<()>>,
+    for_you_task: Option<Task<()>>,
     hero_play_task: Option<Task<()>>,
     /// Play/open in flight, with what the hero's Play button says meanwhile.
     action: Option<(Task<()>, SharedString)>,
@@ -192,6 +195,7 @@ pub struct HomePage {
     history_misses: Arc<Mutex<HashSet<(Mode, String)>>>,
     scroll: ScrollHandle,
     rows: [ScrollHandle; 3],
+    _lists_changed: Option<Subscription>,
 }
 
 impl HomePage {
@@ -214,12 +218,15 @@ impl HomePage {
             display_gen: crate::model::display_generation(),
             refreshed: false,
             refresh_task: None,
+            for_you_task: None,
             hero_play_task: None,
             action: None,
             history_misses: Arc::default(),
             scroll: ScrollHandle::new(),
             rows: Default::default(),
+            _lists_changed: None,
         };
+        page.ensure_lists_observer(cx);
         if let Some(data) = snapshot
             && !data.is_empty()
         {
@@ -229,9 +236,46 @@ impl HomePage {
         page
     }
 
+    /// Subscribes to list changes once `accounts::start` has run (which happens
+    /// right after the initial HomePage is constructed).
+    fn ensure_lists_observer(&mut self, cx: &mut Context<Self>) {
+        if self._lists_changed.is_none() {
+            self._lists_changed =
+                accounts::observe(cx, |page: &mut Self, cx| page.reload_for_you(cx));
+        }
+    }
+
+    /// Recomputes the For you row when synced lists or ratings change.
+    fn reload_for_you(&mut self, cx: &mut Context<Self>) {
+        let Some(db) = cx.try_global::<AppState>().map(|s| s.db.clone()) else {
+            return;
+        };
+        let cw_seeds = continue_watching_seeds(&self.data.continue_items);
+        self.for_you_task = Some(cx.spawn(async move |this, cx| {
+            let for_you = cx
+                .background_spawn(async move { for_you_row(&db, &cw_seeds) })
+                .await;
+            this.update(cx, |page, cx| {
+                page.for_you_task = None;
+                if page.data.for_you != for_you {
+                    let mut next = page.data.clone();
+                    next.for_you = for_you;
+                    if let Some(db) = cx.try_global::<AppState>().map(|s| s.db.clone()) {
+                        let snap = next.clone();
+                        cx.background_spawn(async move { save_snapshot(&db, &snap) })
+                            .detach();
+                    }
+                    page.set_data(next, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
     /// Shows cached content immediately (when available) and refreshes in the
     /// background, running trending and Continue Watching concurrently.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lists_observer(cx);
         if self.refresh_task.is_some() {
             return;
         }
@@ -286,12 +330,8 @@ impl HomePage {
                 let data = cx
                     .background_spawn(async move {
                         let t2 = Instant::now();
-                        let seeds: Vec<i64> = continue_items
-                            .iter()
-                            .filter_map(|i| i.media.as_ref().map(|m| m.id))
-                            .take(FOR_YOU_SEEDS)
-                            .collect();
-                        let for_you = catalog::for_you(&db_final, &seeds);
+                        let cw_seeds = continue_watching_seeds(&continue_items);
+                        let for_you = for_you_row(&db_final, &cw_seeds);
                         crate::app::trace_span("home.load.for_you", t2.elapsed());
                         let data = HomeData {
                             continue_items,
@@ -767,6 +807,7 @@ impl HomePage {
         title: &'static str,
         items: &[PrecomputedPoster],
         scroll: &ScrollHandle,
+        see_all: Option<Route>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (start, end, leading_w, trailing_w) =
@@ -802,7 +843,84 @@ impl HomePage {
         if trailing_w > 0. {
             children.push(horizontal_spacer(trailing_w));
         }
-        row(id, title, scroll, children).into_any_element()
+        let Some(route) = see_all else {
+            return row(id, title, scroll, children).into_any_element();
+        };
+        let pager = |label: &'static str, dir: f32| {
+            let scroll = scroll.clone();
+            div()
+                .id(ElementId::Name(format!("{id}-{label}").into()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(32.))
+                .rounded_full()
+                .text_size(px(20.))
+                .text_color(theme::text_dim())
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::ghost_hover()).text_color(theme::text()))
+                .child(label)
+                .on_click(move |_, window, _| {
+                    let page = scroll.bounds().size.width * 0.8;
+                    let max = scroll.max_offset().width;
+                    let offset = scroll.offset();
+                    let x = (offset.x - page * dir).clamp(-max, px(0.));
+                    scroll.set_offset(point(x, offset.y));
+                    window.refresh();
+                })
+        };
+        let mut strip = div()
+            .id(ElementId::Name(id.into()))
+            .flex()
+            .gap(px(18.))
+            .px(theme::gutter())
+            .pb(px(4.))
+            .overflow_x_scroll()
+            .track_scroll(scroll)
+            .children(children);
+        strip.style().restrict_scroll_to_axis = Some(true);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(theme::gutter())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .font_family(theme::DISPLAY_FONT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(theme::SECTION))
+                                    .text_color(theme::text())
+                                    .child(title),
+                            )
+                            .child(
+                                button(SharedString::from(format!("{id}-see-all")), "See all")
+                                    .kind(ButtonKind::Ghost)
+                                    .compact()
+                                    .on_click(cx.listener(move |page, _, _, cx| {
+                                        page.navigate(route.clone(), cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(pager("‹", -1.))
+                            .child(pager("›", 1.)),
+                    ),
+            )
+            .child(strip)
+            .into_any_element()
     }
 
     fn continue_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -916,6 +1034,7 @@ pub fn skeleton() -> AnyElement {
 
 impl Render for HomePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_lists_observer(cx);
         let trace_start = crate::app::trace_enabled().then(Instant::now);
         let display_gen = crate::model::display_generation();
         if display_gen != self.display_gen {
@@ -988,6 +1107,7 @@ impl Render for HomePage {
                     "For you",
                     &self.precomputed.for_you_cards,
                     &self.rows[1],
+                    Some(Route::ForYou),
                     cx,
                 ));
             }
@@ -997,6 +1117,7 @@ impl Render for HomePage {
                     "Trending now",
                     &self.precomputed.trending_cards,
                     &self.rows[2],
+                    None,
                     cx,
                 ));
             }
@@ -1103,12 +1224,8 @@ fn load(db: &Mutex<Db>, mode: Mode, misses: &Mutex<HashSet<(Mode, String)>>) -> 
         (continue_items, trending)
     });
     let t2 = Instant::now();
-    let seeds: Vec<i64> = continue_items
-        .iter()
-        .filter_map(|i| i.media.as_ref().map(|m| m.id))
-        .take(FOR_YOU_SEEDS)
-        .collect();
-    let for_you = catalog::for_you(db, &seeds);
+    let cw_seeds = continue_watching_seeds(&continue_items);
+    let for_you = for_you_row(db, &cw_seeds);
     crate::app::trace_span("home.load.for_you", t2.elapsed());
     let data = HomeData {
         continue_items,
@@ -1117,6 +1234,66 @@ fn load(db: &Mutex<Db>, mode: Mode, misses: &Mutex<HashSet<(Mode, String)>>) -> 
     };
     save_snapshot(db, &data);
     data
+}
+
+pub(crate) fn continue_watching_seeds(items: &[ContinueItem]) -> Vec<(i64, String)> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let media = item.media.as_ref()?;
+            let title = media_title(media);
+            let title = if title.is_empty() {
+                item.title.clone()
+            } else {
+                title.to_string()
+            };
+            Some((media.id, title))
+        })
+        .collect()
+}
+
+/// Continue Watching `(anilist_id, title)` seeds from Home's cached snapshot,
+/// falling back to recent local progress rows with an AniList id.
+pub(crate) fn cached_continue_seeds(db: &Mutex<Db>) -> Vec<(i64, String)> {
+    let db = lock(db);
+    if let Some(snap) = read_snapshot_db(&db)
+        && !snap.continue_items.is_empty()
+    {
+        return continue_watching_seeds(&snap.continue_items);
+    }
+    let Ok(progress) = db.recent_progress(20) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    progress
+        .into_iter()
+        .filter_map(|p| {
+            let show = db.get_show(&p.show_id).ok()??;
+            let id = show
+                .media
+                .as_ref()
+                .map(|m| m.id)
+                .or(show.summary.anilist_id)?;
+            if !seen.insert(id) {
+                return None;
+            }
+            let title = show
+                .media
+                .as_ref()
+                .map(|m| media_title(m).to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| show.summary.display_title().to_string());
+            Some((id, title))
+        })
+        .collect()
+}
+
+fn for_you_row(db: &Mutex<Db>, cw_seeds: &[(i64, String)]) -> Vec<AniListMedia> {
+    catalog::recommendations(db, cw_seeds)
+        .into_iter()
+        .take(FOR_YOU_ROW_LIMIT)
+        .map(|r| r.media)
+        .collect()
 }
 
 fn hero_play(

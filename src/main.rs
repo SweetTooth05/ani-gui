@@ -22,6 +22,7 @@ mod paths;
 mod playback;
 mod player;
 mod progress;
+mod recommend;
 mod reviews;
 mod skip_times;
 mod ui;

@@ -16,6 +16,7 @@ use crate::model::{Mode, Settings, ShowSummary, StartPage, Stream};
 use crate::ui::calendar::CalendarPage;
 use crate::ui::components::toast::{self, Toasts};
 use crate::ui::downloads_page::DownloadsPage;
+use crate::ui::for_you::ForYouPage;
 use crate::ui::home::HomePage;
 use crate::ui::my_list::MyListPage;
 use crate::ui::player_view::{self, PlayerView};
@@ -172,6 +173,7 @@ pub struct DownloadsChanged;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
     Home,
+    ForYou,
     Search,
     MyList,
     Calendar,
@@ -206,6 +208,7 @@ pub struct PlayRequest {
 
 enum Page {
     Home(Entity<HomePage>),
+    ForYou(Entity<ForYouPage>),
     Search(Entity<SearchPage>),
     MyList(Entity<MyListPage>),
     Calendar(Entity<CalendarPage>),
@@ -421,6 +424,7 @@ impl Root {
                     Page::Home(home)
                 }
             },
+            Route::ForYou => Page::ForYou(cx.new(|cx| ForYouPage::new(root, cx))),
             Route::Search => {
                 let search = self
                     .search
@@ -442,7 +446,7 @@ impl Root {
             Route::Downloads => Page::Downloads(cx.new(|cx| DownloadsPage::new(root, cx))),
             Route::Settings => Page::Settings(cx.new(SettingsPage::new)),
         };
-        if !matches!(route, Route::Show(_) | Route::Player(_)) {
+        if !matches!(route, Route::Show(_) | Route::Player(_) | Route::ForYou) {
             self.stack.clear();
         }
         self.stack.push(Entry { route, page });
@@ -481,6 +485,7 @@ impl Root {
             self.stack.pop();
             match self.stack.last().map(|e| &e.page) {
                 Some(Page::Home(home)) => home.update(cx, |home, cx| home.refresh(cx)),
+                Some(Page::ForYou(for_you)) => for_you.update(cx, |page, cx| page.reload(cx)),
                 Some(Page::Show(show)) => show.update(cx, |show, cx| show.reload(cx)),
                 Some(Page::MyList(list)) => list.update(cx, |list, cx| list.reload(cx)),
                 Some(Page::Downloads(downloads)) => {
@@ -507,6 +512,7 @@ impl Root {
         };
         let current = match &entry.page {
             Page::Home(p) => p.entity_id(),
+            Page::ForYou(p) => p.entity_id(),
             Page::Search(p) => p.entity_id(),
             Page::MyList(p) => p.entity_id(),
             Page::Calendar(p) => p.entity_id(),
@@ -528,6 +534,7 @@ impl Root {
         };
         match &entry.page {
             Page::Home(home) => home.clone().into_any_element(),
+            Page::ForYou(for_you) => for_you.clone().into_any_element(),
             Page::Search(search) => search.clone().into_any_element(),
             Page::MyList(list) => list.clone().into_any_element(),
             Page::Calendar(calendar) => calendar.clone().into_any_element(),
