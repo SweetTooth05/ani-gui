@@ -209,6 +209,9 @@ fn search_url(title: Option<&str>, offset: u32) -> String {
         Some(q) => {
             url.push_str("&title=");
             url.push_str(&percent_encode(q));
+            // MangaDex's relevance order ranks spin-offs above the series;
+            // the most-followed match is nearly always the one meant.
+            url.push_str("&order[followedCount]=desc");
         }
         None => {
             url.push_str("&order[followedCount]=desc");
@@ -772,7 +775,7 @@ mod tests {
 
         let query = search_url(Some("frieren & fern"), 30);
         assert!(query.contains("contentRating[]=safe&contentRating[]=suggestive"));
-        assert!(!query.contains("order[followedCount]"));
+        assert!(query.contains("order[followedCount]=desc"));
         assert!(query.contains("title=frieren%20%26%20fern"));
         assert!(query.contains("offset=30"));
 
