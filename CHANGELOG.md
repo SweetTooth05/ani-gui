@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **For you, based on your ratings**: recommendations now learn from your
+  MyAnimeList and AniList scores, statuses and watch history, say why each
+  show was picked ("Because you rated Frieren 10"), and refresh when your
+  lists change. "See all" on Home opens a full For you page.
+- Rate a show from the player: when its last episode ends, a card offers the
+  1–10 score, sent to MyAnimeList and/or AniList.
 - One-click AniList sign-in in official builds, with no Client ID or token paste needed.
+- **Manga (MangaDex)**: browse and search MangaDex from the new **Manga**
+  sidebar page with a **Continue reading** row, title pages with chapter lists
+  and translation language selection, and an in-window reader with **Pages**
+  (default page flipper) and **Scroll** modes plus a **Data saver** toggle.
 
 ## [0.0.3] — 2026-11-28
 

@@ -573,6 +573,7 @@ macro_rules! ui_icons {
 
 ui_icons!(
     "arrow-left",
+    "book-open",
     "bookmark",
     "calendar",
     "captions",

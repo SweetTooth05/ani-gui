@@ -18,6 +18,9 @@ use crate::ui::components::toast::{self, Toasts};
 use crate::ui::downloads_page::DownloadsPage;
 use crate::ui::for_you::ForYouPage;
 use crate::ui::home::HomePage;
+use crate::ui::manga_page::MangaPage;
+use crate::ui::manga_reader::{self, MangaReader};
+use crate::ui::manga_title::MangaTitlePage;
 use crate::ui::my_list::MyListPage;
 use crate::ui::player_view::{self, PlayerView};
 use crate::ui::search::{SearchFilter, SearchPage};
@@ -95,6 +98,7 @@ pub fn bind_keys(cx: &mut App) {
         }
     });
     player_view::bind_keys(cx);
+    manga_reader::bind_keys(cx);
     if cfg!(target_os = "linux") {
         cx.bind_keys([
             KeyBinding::new("ctrl-q", Quit, None),
@@ -177,10 +181,16 @@ pub enum Route {
     Search,
     MyList,
     Calendar,
+    Manga,
     Downloads,
     Settings,
     Show(ShowRef),
     Player(PlayRequest),
+    MangaTitle(String),
+    MangaReader {
+        manga_id: String,
+        chapter_id: String,
+    },
 }
 
 /// A show to open: the AllAnime entry when known, else the AniList id the
@@ -212,6 +222,9 @@ enum Page {
     Search(Entity<SearchPage>),
     MyList(Entity<MyListPage>),
     Calendar(Entity<CalendarPage>),
+    Manga(Entity<MangaPage>),
+    MangaTitle(Entity<MangaTitlePage>),
+    MangaReader(Entity<MangaReader>),
     Downloads(Entity<DownloadsPage>),
     Settings(Entity<SettingsPage>),
     Show(Entity<ShowPage>),
@@ -443,10 +456,30 @@ impl Root {
             }
             Route::MyList => Page::MyList(cx.new(|cx| MyListPage::new(root, cx))),
             Route::Calendar => Page::Calendar(cx.new(|cx| CalendarPage::new(root, cx))),
+            Route::Manga => Page::Manga(cx.new(|cx| MangaPage::new(root, cx))),
             Route::Downloads => Page::Downloads(cx.new(|cx| DownloadsPage::new(root, cx))),
             Route::Settings => Page::Settings(cx.new(SettingsPage::new)),
+            Route::MangaTitle(id) => {
+                let id = id.clone();
+                Page::MangaTitle(cx.new(|cx| MangaTitlePage::new(id, root, cx)))
+            }
+            Route::MangaReader {
+                manga_id,
+                chapter_id,
+            } => {
+                let manga_id = manga_id.clone();
+                let chapter_id = chapter_id.clone();
+                Page::MangaReader(cx.new(|cx| MangaReader::new(manga_id, chapter_id, root, cx)))
+            }
         };
-        if !matches!(route, Route::Show(_) | Route::Player(_) | Route::ForYou) {
+        if !matches!(
+            route,
+            Route::Show(_)
+                | Route::Player(_)
+                | Route::ForYou
+                | Route::MangaTitle(_)
+                | Route::MangaReader { .. }
+        ) {
             self.stack.clear();
         }
         self.stack.push(Entry { route, page });
@@ -464,9 +497,17 @@ impl Root {
     /// Returns to the previous page, if any. The player saves its progress
     /// first and then calls `close_player`.
     pub fn back(&mut self, cx: &mut Context<Self>) {
-        if let Some(Page::Player(player)) = self.stack.last().map(|e| &e.page) {
-            player.clone().update(cx, |player, cx| player.leave(cx));
-            return;
+        match self.stack.last().map(|e| &e.page) {
+            Some(Page::Player(player)) => {
+                player.clone().update(cx, |player, cx| player.leave(cx));
+                return;
+            }
+            Some(Page::MangaReader(reader)) => {
+                reader
+                    .clone()
+                    .update(cx, |reader, cx| reader.save_progress_now(cx));
+            }
+            _ => {}
         }
         self.pop(cx);
     }
@@ -488,6 +529,10 @@ impl Root {
                 Some(Page::ForYou(for_you)) => for_you.update(cx, |page, cx| page.reload(cx)),
                 Some(Page::Show(show)) => show.update(cx, |show, cx| show.reload(cx)),
                 Some(Page::MyList(list)) => list.update(cx, |list, cx| list.reload(cx)),
+                Some(Page::Manga(manga)) => manga.update(cx, |manga, cx| manga.refresh_recent(cx)),
+                Some(Page::MangaTitle(title)) => {
+                    title.update(cx, |title, cx| title.refresh_progress(cx))
+                }
                 Some(Page::Downloads(downloads)) => {
                     downloads.update(cx, |downloads, cx| downloads.sync(cx))
                 }
@@ -516,6 +561,9 @@ impl Root {
             Page::Search(p) => p.entity_id(),
             Page::MyList(p) => p.entity_id(),
             Page::Calendar(p) => p.entity_id(),
+            Page::Manga(p) => p.entity_id(),
+            Page::MangaTitle(p) => p.entity_id(),
+            Page::MangaReader(p) => p.entity_id(),
             Page::Downloads(p) => p.entity_id(),
             Page::Settings(p) => p.entity_id(),
             Page::Show(p) => p.entity_id(),
@@ -538,6 +586,9 @@ impl Root {
             Page::Search(search) => search.clone().into_any_element(),
             Page::MyList(list) => list.clone().into_any_element(),
             Page::Calendar(calendar) => calendar.clone().into_any_element(),
+            Page::Manga(manga) => manga.clone().into_any_element(),
+            Page::MangaTitle(title) => title.clone().into_any_element(),
+            Page::MangaReader(reader) => reader.clone().into_any_element(),
             Page::Downloads(downloads) => downloads.clone().into_any_element(),
             Page::Settings(settings) => settings.clone().into_any_element(),
             Page::Show(show) => show.clone().into_any_element(),
@@ -545,11 +596,17 @@ impl Root {
         }
     }
 
-    /// Saves playback progress synchronously if the player is open on quit.
+    /// Saves playback or reading progress synchronously if open on quit.
     fn save_player_for_quit(&mut self, cx: &mut Context<Self>) {
         for entry in &self.stack {
-            if let Page::Player(player) = &entry.page {
-                player.update(cx, |player, _| player.save_for_quit());
+            match &entry.page {
+                Page::Player(player) => {
+                    player.update(cx, |player, _| player.save_for_quit());
+                }
+                Page::MangaReader(reader) => {
+                    reader.update(cx, |reader, cx| reader.save_progress_now(cx));
+                }
+                _ => {}
             }
         }
     }
@@ -588,11 +645,14 @@ impl Render for Root {
         if trace_enabled() && FIRST_FRAME.set(()).is_ok() {
             trace_event("root_first_render");
         }
-        // The player draws in the dark palette whatever the theme; this
-        // runs before any page renders in this frame.
-        theme::set_stage(
-            matches!(self.phase, Phase::Ready) && matches!(self.current(), Some(Route::Player(_))),
-        );
+        // The player and manga reader draw in the dark palette whatever the
+        // theme; this runs before any page renders in this frame.
+        let full_stage = matches!(self.phase, Phase::Ready)
+            && matches!(
+                self.current(),
+                Some(Route::Player(_) | Route::MangaReader { .. })
+            );
+        theme::set_stage(full_stage);
         let body = match &self.phase {
             Phase::Starting => div()
                 .size_full()
@@ -611,7 +671,7 @@ impl Render for Root {
                 "Couldn't open your library",
                 format!("{err}\nDatabase: {}", paths::db_path().display()),
             ),
-            Phase::Ready if matches!(self.current(), Some(Route::Player(_))) => self.render_page(),
+            Phase::Ready if full_stage => self.render_page(),
             Phase::Ready => {
                 let active = self.current().cloned().unwrap_or(Route::Home);
                 div()

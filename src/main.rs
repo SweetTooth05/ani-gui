@@ -15,6 +15,8 @@ mod history;
 mod images;
 mod keep_awake;
 mod lists;
+mod manga;
+mod mangadex;
 mod model;
 mod net;
 mod opener;
