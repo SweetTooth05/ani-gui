@@ -271,7 +271,7 @@ fn same(a: &str, b: &str) -> bool {
 pub fn bind() -> Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", REDIRECT_PORT)).with_context(|| {
         format!(
-            "Couldn't listen on port {REDIRECT_PORT} for MyAnimeList's redirect. \
+            "Couldn't listen on port {REDIRECT_PORT} for the sign-in redirect. \
              Is another sign-in (or another program) using it?"
         )
     })
@@ -312,7 +312,6 @@ pub fn wait_for_code(
 /// replies with [`RELAY_HTML`] to forward the URL fragment to `/callback/token`,
 /// which delivers the access token. Gives up after `timeout`, when `cancel` is
 /// set, or when the user denies access.
-#[allow(dead_code)]
 pub fn wait_for_token(
     listener: TcpListener,
     state: &str,
@@ -778,5 +777,15 @@ mod tests {
         assert!(relay.starts_with("HTTP/1.1 200"), "{relay}");
         assert!(icon.starts_with("HTTP/1.1 404"), "{icon}");
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    }
+
+    #[test]
+    fn loopback_reports_port_busy() {
+        let _busy = TcpListener::bind(("127.0.0.1", REDIRECT_PORT)).unwrap();
+        let err = bind().unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("another sign-in"), "{msg}");
+        assert!(msg.contains(&REDIRECT_PORT.to_string()), "{msg}");
+        assert!(!msg.contains("MyAnimeList"), "{msg}");
     }
 }

@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- One-click AniList sign-in in official builds, with no Client ID or token paste needed.
+
 ## [0.0.3] — 2026-11-28
 
 ### Added

@@ -133,8 +133,8 @@ pub struct AccountsSection {
     awaiting_token: bool,
     /// Services being connected or disconnected.
     working: HashSet<Service>,
-    /// Stops a MAL sign-in waiting for the browser.
-    mal_cancel: Option<Arc<AtomicBool>>,
+    /// Stops a loopback sign-in waiting for the browser, per service.
+    browser_cancel: HashMap<Service, Arc<AtomicBool>>,
     /// Why the last connect failed, per service.
     errors: HashMap<Service, String>,
     /// Client IDs are filled from the database once, not over typing.
@@ -163,7 +163,7 @@ impl AccountsSection {
             token: cx.new(|cx| TextInput::new("Paste the token here", cx)),
             awaiting_token: false,
             working: HashSet::new(),
-            mal_cancel: None,
+            browser_cancel: HashMap::new(),
             errors: HashMap::new(),
             filled: false,
             load_task: None,
@@ -231,6 +231,12 @@ impl AccountsSection {
         }
     }
 
+    fn use_anilist_loopback(&self, cx: &Context<Self>) -> bool {
+        lists::builtin_client_id(Service::AniList).is_some()
+            && !self.custom_open.contains(&Service::AniList)
+            && self.client_id(Service::AniList, cx).is_empty()
+    }
+
     fn toggle_custom(&mut self, service: Service, cx: &mut Context<Self>) {
         if self.custom_open.remove(&service) {
             if let Some(input) = self.client_ids.get(&service) {
@@ -263,6 +269,7 @@ impl AccountsSection {
             });
         if let Err(err) = spawned {
             self.working.remove(&service);
+            self.browser_cancel.remove(&service);
             self.errors
                 .insert(service, format!("Couldn't start: {err}"));
             return;
@@ -273,6 +280,7 @@ impl AccountsSection {
                 .unwrap_or_else(|_| Err(anyhow!("stopped unexpectedly")));
             this.update(cx, |section, cx| {
                 section.working.remove(&service);
+                section.browser_cancel.remove(&service);
                 match result {
                     Ok(value) => done(section, value, cx),
                     Err(err) => {
@@ -292,13 +300,24 @@ impl AccountsSection {
         match service {
             Service::Mal => {
                 let cancel = Arc::new(AtomicBool::new(false));
-                self.mal_cancel = Some(cancel.clone());
+                self.browser_cancel.insert(service, cancel.clone());
                 self.run(
                     service,
                     move || lists::connect_mal(&client_id, cancel),
-                    |section, name, cx| {
-                        section.mal_cancel = None;
+                    |_, name, cx| {
                         toast::info(cx, format!("Connected to MyAnimeList as {name}"));
+                    },
+                    cx,
+                );
+            }
+            Service::AniList if self.use_anilist_loopback(cx) => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.browser_cancel.insert(service, cancel.clone());
+                self.run(
+                    service,
+                    move || lists::connect_anilist_loopback(cancel),
+                    |_, name, cx| {
+                        toast::info(cx, format!("Connected to AniList as {name}"));
                     },
                     cx,
                 );
@@ -320,16 +339,12 @@ impl AccountsSection {
     }
 
     fn cancel(&mut self, service: Service, cx: &mut Context<Self>) {
-        match service {
-            Service::Mal => {
-                if let Some(cancel) = self.mal_cancel.take() {
-                    cancel.store(true, Ordering::SeqCst);
-                }
-            }
-            Service::AniList => {
-                self.awaiting_token = false;
-                self.token.update(cx, |input, cx| input.set_text("", cx));
-            }
+        if let Some(cancel) = self.browser_cancel.remove(&service) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if service == Service::AniList {
+            self.awaiting_token = false;
+            self.token.update(cx, |input, cx| input.set_text("", cx));
         }
         cx.notify();
     }
@@ -498,7 +513,7 @@ impl AccountsSection {
         let has_builtin = lists::builtin_client_id(service).is_some();
         let show_custom = !has_builtin || self.custom_open.contains(&service);
         let has_id = !self.client_id(service, cx).is_empty();
-        let waiting_browser = working && service == Service::Mal && self.mal_cancel.is_some();
+        let waiting_browser = working && self.browser_cancel.contains_key(&service);
         let pasting = service == Service::AniList && self.awaiting_token;
 
         let connect_btn = |disabled: bool| {

@@ -18,7 +18,7 @@ ani-cli does the stream extraction, ani-gui keeps working as ani-cli updates.
 
 **Docs:** [Features and player keys](docs/features.md) ·
 [Install guide](docs/install.md) (updates, uninstalling, macOS, Windows) ·
-[MyAnimeList and AniList](docs/accounts.md) ·
+[MyAnimeList and AniList](docs/accounts.md) (one-click sign-in in official builds) ·
 [Where your data lives](docs/data.md) ·
 [Troubleshooting](docs/troubleshooting.md) ·
 [Contributing](CONTRIBUTING.md)
