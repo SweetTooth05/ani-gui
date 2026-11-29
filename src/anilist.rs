@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::model::{Airing, AniListMedia, FuzzyDate, MediaTag, Ranking};
-use crate::net;
+use crate::{net, recommend};
 
 pub const API: &str = "https://graphql.anilist.co";
 
@@ -36,6 +36,13 @@ const SCHEDULE_GQL: &str = "query ($page: Int, $from: Int, $to: Int) { \
 const RECOMMENDATIONS_GQL: &str = "query ($ids: [Int]) { Page(perPage: 50) { \
     media(id_in: $ids, type: ANIME) { id recommendations(sort: RATING_DESC, perPage: 10) { \
     nodes { mediaRecommendation { ...card } } } } } }";
+
+const GRAPH_GQL: &str = "query ($ids: [Int]) { Page(perPage: 25) { \
+    media(id_in: $ids, type: ANIME) { id recommendations(sort: RATING_DESC, perPage: 15) { \
+    nodes { rating mediaRecommendation { ...card popularity tags { name rank } } } } } } }";
+
+const TRAITS_GQL: &str = "query ($ids: [Int]) { Page(perPage: 50) { \
+    media(id_in: $ids, type: ANIME) { id genres tags { name rank } } } }";
 
 const SCHEDULE_MAX_PAGES: i64 = 3;
 
@@ -340,6 +347,101 @@ pub fn recommendations(ids: &[i64]) -> Result<Vec<AniListMedia>> {
     let ids = &ids[..ids.len().min(50)];
     let v = query(RECOMMENDATIONS_GQL, json!({ "ids": ids }))?;
     Ok(parse_recommendations(&v, ids))
+}
+
+fn parse_tag_ranks(v: &Value) -> Vec<(String, u8)> {
+    v.as_array()
+        .map(|tags| {
+            tags.iter()
+                .filter(|t| t["isAdult"].as_bool() != Some(true))
+                .filter_map(|t| {
+                    let name = text(&t["name"])?;
+                    let rank = num::<u8>(&t["rank"]).unwrap_or(0).min(100);
+                    Some((name, rank))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Recommendation edges `(seed -> recommended media)` with AniList vote counts,
+/// skipping null and adult entries.
+pub fn parse_graph(v: &Value) -> Vec<recommend::Edge> {
+    let Some(media) = v["data"]["Page"]["media"].as_array() else {
+        return Vec::new();
+    };
+    let mut edges = Vec::new();
+    for seed_media in media {
+        let Some(seed) = seed_media["id"].as_i64() else {
+            continue;
+        };
+        let Some(nodes) = seed_media["recommendations"]["nodes"].as_array() else {
+            continue;
+        };
+        for node in nodes {
+            let rec = &node["mediaRecommendation"];
+            if !is_listable(rec) {
+                continue;
+            }
+            let rating = node["rating"]
+                .as_i64()
+                .and_then(|r| i32::try_from(r).ok())
+                .unwrap_or(0);
+            let tags = parse_tag_ranks(&rec["tags"]);
+            edges.push(recommend::Edge {
+                seed,
+                rating,
+                media: parse_media(rec),
+                tags,
+            });
+        }
+    }
+    edges
+}
+
+/// Recommendation graph for `ids`, queried in batches of at most `MAX_SEEDS` (25).
+#[allow(dead_code)]
+pub fn recommendation_graph(ids: &[i64]) -> Result<Vec<recommend::Edge>> {
+    let mut all = Vec::new();
+    for chunk in ids.chunks(recommend::MAX_SEEDS) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let v = query(GRAPH_GQL, json!({ "ids": chunk }))?;
+        all.extend(parse_graph(&v));
+    }
+    Ok(all)
+}
+
+/// Genre and ranked tag data per AniList media id, for taste profiling.
+pub fn parse_traits(v: &Value) -> HashMap<i64, recommend::MediaTraits> {
+    let Some(media) = v["data"]["Page"]["media"].as_array() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(media.len());
+    for item in media {
+        let Some(id) = item["id"].as_i64() else {
+            continue;
+        };
+        let genres = item["genres"]
+            .as_array()
+            .map(|g| g.iter().filter_map(text).collect())
+            .unwrap_or_default();
+        let tags = parse_tag_ranks(&item["tags"]);
+        out.insert(id, (genres, tags));
+    }
+    out
+}
+
+/// Genres and tag ranks for up to 50 media ids, in one plain GraphQL request.
+#[allow(dead_code)]
+pub fn traits(ids: &[i64]) -> Result<HashMap<i64, recommend::MediaTraits>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = &ids[..ids.len().min(recommend::MAX_TRAIT_ENTRIES)];
+    let v = query_plain(TRAITS_GQL, json!({ "ids": ids }))?;
+    Ok(parse_traits(&v))
 }
 
 /// AniList's fixed genre list (without Hentai, which ani-gui never lists).
@@ -875,5 +977,81 @@ mod tests {
         } } }));
         assert!(more);
         assert_eq!(media.iter().map(|m| m.id).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn graph_parse_skips_null_adult() {
+        let v = json!({ "data": { "Page": { "media": [
+            {
+                "id": 100,
+                "recommendations": { "nodes": [
+                    { "rating": 42, "mediaRecommendation": null },
+                    { "rating": 15, "mediaRecommendation": { "id": 1, "isAdult": true, "title": { "romaji": "Adult" } } },
+                    {
+                        "rating": 27,
+                        "mediaRecommendation": {
+                            "id": 2,
+                            "isAdult": false,
+                            "title": { "romaji": "Pick" },
+                            "averageScore": 85,
+                            "popularity": 120000,
+                            "genres": ["Fantasy"],
+                            "tags": [
+                                { "name": "Magic", "rank": 88 },
+                                { "name": "", "rank": 50 }
+                            ]
+                        }
+                    },
+                    {
+                        "rating": -3,
+                        "mediaRecommendation": {
+                            "id": 3,
+                            "title": { "romaji": "Downvoted" }
+                        }
+                    }
+                ] }
+            }
+        ] } } });
+        let edges = parse_graph(&v);
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0].seed, 100);
+        assert_eq!(edges[0].rating, 27);
+        assert_eq!(edges[0].media.id, 2);
+        assert_eq!(edges[0].media.popularity, Some(120_000));
+        assert_eq!(edges[0].media.score, Some(85));
+        assert_eq!(edges[0].tags, vec![("Magic".to_string(), 88)]);
+        assert_eq!(edges[1].seed, 100);
+        assert_eq!(edges[1].rating, -3);
+        assert_eq!(edges[1].media.id, 3);
+    }
+
+    #[test]
+    fn traits_parse() {
+        let v = json!({ "data": { "Page": { "media": [
+            {
+                "id": 10,
+                "genres": ["Adventure", "Fantasy"],
+                "tags": [
+                    { "name": "Iyashikei", "rank": 92 },
+                    { "name": "Magic", "rank": 70 },
+                    { "name": "", "rank": 80 }
+                ]
+            },
+            {
+                "id": 20,
+                "genres": ["Drama"],
+                "tags": []
+            }
+        ] } } });
+        let map = parse_traits(&v);
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map[&10],
+            (
+                vec!["Adventure".to_string(), "Fantasy".to_string()],
+                vec![("Iyashikei".to_string(), 92), ("Magic".to_string(), 70)]
+            )
+        );
+        assert_eq!(map[&20], (vec!["Drama".to_string()], vec![]));
     }
 }
