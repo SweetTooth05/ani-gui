@@ -18,6 +18,7 @@ use crate::ui::components::toast::{self, Toasts};
 use crate::ui::downloads_page::DownloadsPage;
 use crate::ui::home::HomePage;
 use crate::ui::manga_page::MangaPage;
+use crate::ui::manga_title::MangaTitlePage;
 use crate::ui::my_list::MyListPage;
 use crate::ui::player_view::{self, PlayerView};
 use crate::ui::search::{SearchFilter, SearchPage};
@@ -182,7 +183,6 @@ pub enum Route {
     Show(ShowRef),
     Player(PlayRequest),
     MangaTitle(String),
-    #[allow(dead_code)]
     MangaReader {
         manga_id: String,
         chapter_id: String,
@@ -218,6 +218,7 @@ enum Page {
     MyList(Entity<MyListPage>),
     Calendar(Entity<CalendarPage>),
     Manga(Entity<MangaPage>),
+    MangaTitle(Entity<MangaTitlePage>),
     Downloads(Entity<DownloadsPage>),
     Settings(Entity<SettingsPage>),
     Show(Entity<ShowPage>),
@@ -452,7 +453,10 @@ impl Root {
             Route::Manga => Page::Manga(cx.new(|cx| MangaPage::new(root, cx))),
             Route::Downloads => Page::Downloads(cx.new(|cx| DownloadsPage::new(root, cx))),
             Route::Settings => Page::Settings(cx.new(SettingsPage::new)),
-            Route::MangaTitle(id) => Page::MangaPlaceholder(format!("Manga {id}").into()),
+            Route::MangaTitle(id) => {
+                let id = id.clone();
+                Page::MangaTitle(cx.new(|cx| MangaTitlePage::new(id, root, cx)))
+            }
             Route::MangaReader {
                 manga_id,
                 chapter_id,
@@ -503,6 +507,9 @@ impl Root {
                 Some(Page::Show(show)) => show.update(cx, |show, cx| show.reload(cx)),
                 Some(Page::MyList(list)) => list.update(cx, |list, cx| list.reload(cx)),
                 Some(Page::Manga(manga)) => manga.update(cx, |manga, cx| manga.refresh_recent(cx)),
+                Some(Page::MangaTitle(title)) => {
+                    title.update(cx, |title, cx| title.refresh_progress(cx))
+                }
                 Some(Page::Downloads(downloads)) => {
                     downloads.update(cx, |downloads, cx| downloads.sync(cx))
                 }
@@ -531,6 +538,7 @@ impl Root {
             Page::MyList(p) => p.entity_id(),
             Page::Calendar(p) => p.entity_id(),
             Page::Manga(p) => p.entity_id(),
+            Page::MangaTitle(p) => p.entity_id(),
             Page::Downloads(p) => p.entity_id(),
             Page::Settings(p) => p.entity_id(),
             Page::Show(p) => p.entity_id(),
@@ -554,6 +562,7 @@ impl Root {
             Page::MyList(list) => list.clone().into_any_element(),
             Page::Calendar(calendar) => calendar.clone().into_any_element(),
             Page::Manga(manga) => manga.clone().into_any_element(),
+            Page::MangaTitle(title) => title.clone().into_any_element(),
             Page::Downloads(downloads) => downloads.clone().into_any_element(),
             Page::Settings(settings) => settings.clone().into_any_element(),
             Page::Show(show) => show.clone().into_any_element(),
