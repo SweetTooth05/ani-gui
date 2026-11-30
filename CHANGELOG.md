@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sidebar page with a **Continue reading** row, title pages with chapter lists
   and translation language selection, and an in-window reader with **Pages**
   (default page flipper) and **Scroll** modes plus a **Data saver** toggle.
+- Episode thumbnails, English titles, air dates and clamped overviews from
+  ani.zip on show pages (with AniList fallback and 1-day caching), also feeding
+  the player loading screen and Continue Watching backdrops.
 
 ## [0.0.3] — 2026-11-28
 

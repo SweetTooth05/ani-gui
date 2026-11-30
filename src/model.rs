@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -122,6 +123,21 @@ pub struct AniListMedia {
     /// most relevant first. Only the detail query asks for them.
     #[serde(default)]
     pub tags: Vec<MediaTag>,
+    /// Compact episode thumbnails and English titles from ani.zip, keyed by
+    /// normalized episode number (e.g. `"1"`, `"12.5"`). Kept lightweight so
+    /// callers holding only `AniListMedia` (player loading screen, Continue
+    /// Watching) benefit without bloating `shows.media_json` with overviews.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub anizip_episodes: HashMap<String, EpisodeThumb>,
+}
+
+/// Compact per-episode title and thumbnail URL stored on [`AniListMedia`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeThumb {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// One of AniList's tags on a show.
