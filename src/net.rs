@@ -122,6 +122,41 @@ pub fn get_json_with_headers(url: &str, headers: &[(&str, &str)]) -> Result<(Val
     Ok((value, parsed_headers))
 }
 
+/// GETs `url` and decodes JSON, returning `Ok(None)` on HTTP 404/204 or an
+/// empty body. Other non-2xx statuses are errors (HTTP 429 returns
+/// [`RateLimited`]).
+pub fn get_json_optional(url: &str, headers: &[(&str, &str)]) -> Result<Option<Value>> {
+    let mut req = RAW_AGENT.get(url).header("Accept", "application/json");
+    for &(name, value) in headers {
+        req = req.header(name, value);
+    }
+    let mut resp = req.call().with_context(|| format!("GET {url}"))?;
+    let status = resp.status().as_u16();
+    if status == 404 || status == 204 {
+        return Ok(None);
+    }
+    if status == 429 {
+        let parsed_headers = extract_headers(&resp);
+        return Err(anyhow::Error::new(RateLimited {
+            retry_after: parsed_headers.retry_after,
+        })
+        .context(format!("GET {url}")));
+    }
+    if !(200..300).contains(&status) {
+        bail!("GET {url}: HTTP {status}");
+    }
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .with_context(|| format!("reading body of {url}"))?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: Value =
+        serde_json::from_str(&text).with_context(|| format!("decoding JSON from {url}"))?;
+    Ok(Some(value))
+}
+
 /// GETs `url` as bytes and returns `X-RateLimit-Retry-After` / `Retry-After`
 /// and `X-Cache` headers if present.
 pub fn get_bytes_with_headers(url: &str, headers: &[(&str, &str)]) -> Result<(Vec<u8>, Headers)> {

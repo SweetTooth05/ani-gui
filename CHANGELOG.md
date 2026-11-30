@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   LTR / RTL direction, Fit height / Fit width, strip image gap, and Data saver,
   plus auto-hiding chrome, Home/End shortcuts, and end-of-chapter / caught-up
   cards.
+- Episode thumbnails, English titles, air dates and clamped overviews from
+  ani.zip on show pages (with AniList fallback and 1-day caching), also feeding
+  the player loading screen and Continue Watching backdrops.
 
 ## [0.0.3] — 2026-11-28
 
