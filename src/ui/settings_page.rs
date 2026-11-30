@@ -15,8 +15,8 @@ use gpui::{
 use crate::app::AppState;
 use crate::diagnostics::{self, Report};
 use crate::model::{
-    Accent, BrowsePreset, ClockFormat, Mode, SEEK_CHOICES, Settings, StartPage, Theme,
-    TitleLanguage, UP_NEXT_CHOICES,
+    Accent, BrowsePreset, ClockFormat, ImageFit, Mode, ReaderMode, ReadingDirection, SEEK_CHOICES,
+    Settings, StartPage, Theme, TitleLanguage, UP_NEXT_CHOICES,
 };
 use crate::ui::accounts::AccountsSection;
 use crate::ui::components::button::{ButtonKind, button, segmented};
@@ -582,6 +582,62 @@ impl SettingsPage {
             .into_any_element()
     }
 
+    fn render_manga(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.settings;
+        section("Manga")
+            .child(setting_row(
+                "Reading style",
+                "Show one page at a time or a continuous vertical long strip.",
+                self.choices(
+                    "settings-manga-mode",
+                    ReaderMode::ALL,
+                    s.manga_reader_mode,
+                    ReaderMode::label,
+                    |s, v| s.manga_reader_mode = v,
+                    cx,
+                ),
+            ))
+            .child(setting_row(
+                "Reading direction",
+                "Right to left swaps arrow keys and left/right click zones in Single page mode.",
+                self.choices(
+                    "settings-manga-direction",
+                    ReadingDirection::ALL,
+                    s.manga_reading_direction,
+                    ReadingDirection::label,
+                    |s, v| s.manga_reading_direction = v,
+                    cx,
+                ),
+            ))
+            .child(setting_row(
+                "Image fit",
+                "Scale pages to fit the window height or width.",
+                self.choices(
+                    "settings-manga-fit",
+                    ImageFit::ALL,
+                    s.manga_image_fit,
+                    ImageFit::label,
+                    |s, v| s.manga_image_fit = v,
+                    cx,
+                ),
+            ))
+            .child(setting_row(
+                "Gap between images",
+                "Add spacing between consecutive pages in Long strip mode.",
+                switch("settings-manga-strip-gap", s.manga_strip_gap)
+                    .on_click(self.on(|s| s.manga_strip_gap = !s.manga_strip_gap, cx))
+                    .into_any_element(),
+            ))
+            .child(setting_row(
+                "Data saver",
+                "Load smaller compressed page images from MangaDex to save bandwidth.",
+                switch("settings-manga-data-saver", s.manga_data_saver)
+                    .on_click(self.on(|s| s.manga_data_saver = !s.manga_data_saver, cx))
+                    .into_any_element(),
+            ))
+            .into_any_element()
+    }
+
     fn render_downloads(&self, cx: &mut Context<Self>) -> AnyElement {
         let changed = self.typed_dir(cx).is_some();
         let current = self.settings.download_dir.clone();
@@ -836,6 +892,7 @@ impl Render for SettingsPage {
                     .child(self.render_appearance(cx))
                     .child(self.render_playback(cx))
                     .child(self.render_browsing(cx))
+                    .child(self.render_manga(cx))
                     .child(self.render_downloads(cx))
                     .child(self.render_updates(cx))
                     .child(self.render_accounts())

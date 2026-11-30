@@ -1117,6 +1117,12 @@ fn setting_entries(s: &Settings) -> Result<Vec<(&'static str, String)>> {
             "manga_reader_mode",
             s.manga_reader_mode.as_str().to_string(),
         ),
+        (
+            "manga_reading_direction",
+            s.manga_reading_direction.as_str().to_string(),
+        ),
+        ("manga_image_fit", s.manga_image_fit.as_str().to_string()),
+        ("manga_strip_gap", flag(s.manga_strip_gap)),
     ])
 }
 
@@ -1156,6 +1162,9 @@ fn apply_setting(s: &mut Settings, key: &str, value: String) {
         "manga_language" if !value.is_empty() => s.manga_language = value,
         "manga_data_saver" => set(&mut s.manga_data_saver, &value),
         "manga_reader_mode" => set(&mut s.manga_reader_mode, &value),
+        "manga_reading_direction" => set(&mut s.manga_reading_direction, &value),
+        "manga_image_fit" => set(&mut s.manga_image_fit, &value),
+        "manga_strip_gap" => set(&mut s.manga_strip_gap, &value),
         _ => {}
     }
 }
@@ -1865,6 +1874,9 @@ mod tests {
             manga_language: "ja".into(),
             manga_data_saver: true,
             manga_reader_mode: crate::model::ReaderMode::Scroll,
+            manga_reading_direction: crate::model::ReadingDirection::Rtl,
+            manga_image_fit: crate::model::ImageFit::Width,
+            manga_strip_gap: false,
         };
         db.save_settings(&custom).unwrap();
         assert_eq!(db.load_settings().unwrap(), custom);
@@ -1959,11 +1971,20 @@ mod tests {
         assert_eq!(defaults.manga_language, "en");
         assert!(!defaults.manga_data_saver);
         assert_eq!(defaults.manga_reader_mode, crate::model::ReaderMode::Pages);
+        assert_eq!(
+            defaults.manga_reading_direction,
+            crate::model::ReadingDirection::Ltr
+        );
+        assert_eq!(defaults.manga_image_fit, crate::model::ImageFit::Height);
+        assert!(defaults.manga_strip_gap);
 
         let custom = Settings {
             manga_language: "es-la".into(),
             manga_data_saver: true,
             manga_reader_mode: crate::model::ReaderMode::Scroll,
+            manga_reading_direction: crate::model::ReadingDirection::Rtl,
+            manga_image_fit: crate::model::ImageFit::Width,
+            manga_strip_gap: false,
             ..Settings::default()
         };
         db.save_settings(&custom).unwrap();
@@ -1971,18 +1992,35 @@ mod tests {
         assert_eq!(loaded.manga_language, "es-la");
         assert!(loaded.manga_data_saver);
         assert_eq!(loaded.manga_reader_mode, crate::model::ReaderMode::Scroll);
-
-        // Invalid reader mode falls back to default (Pages).
-        db.conn
-            .execute(
-                "UPDATE settings SET value = 'invalid' WHERE key = 'manga_reader_mode'",
-                [],
-            )
-            .unwrap();
         assert_eq!(
-            db.load_settings().unwrap().manga_reader_mode,
-            crate::model::ReaderMode::Pages
+            loaded.manga_reading_direction,
+            crate::model::ReadingDirection::Rtl
         );
+        assert_eq!(loaded.manga_image_fit, crate::model::ImageFit::Width);
+        assert!(!loaded.manga_strip_gap);
+
+        // Invalid values fall back to defaults.
+        for key in [
+            "manga_reader_mode",
+            "manga_reading_direction",
+            "manga_image_fit",
+            "manga_strip_gap",
+        ] {
+            db.conn
+                .execute(
+                    "UPDATE settings SET value = 'invalid' WHERE key = ?1",
+                    [key],
+                )
+                .unwrap();
+        }
+        let fallback = db.load_settings().unwrap();
+        assert_eq!(fallback.manga_reader_mode, crate::model::ReaderMode::Pages);
+        assert_eq!(
+            fallback.manga_reading_direction,
+            crate::model::ReadingDirection::Ltr
+        );
+        assert_eq!(fallback.manga_image_fit, crate::model::ImageFit::Height);
+        assert!(fallback.manga_strip_gap);
     }
 
     #[test]
