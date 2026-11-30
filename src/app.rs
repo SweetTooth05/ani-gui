@@ -645,14 +645,19 @@ impl Render for Root {
         if trace_enabled() && FIRST_FRAME.set(()).is_ok() {
             trace_event("root_first_render");
         }
-        // The player and manga reader draw in the dark palette whatever the
-        // theme; this runs before any page renders in this frame.
-        let full_stage = matches!(self.phase, Phase::Ready)
+        // The video player draws in the dark palette whatever the theme; this
+        // runs before any page renders in this frame. Both the player and the
+        // manga reader hide the sidebar (the manga reader keeps a near-black
+        // page stage while styling its own bars and popovers with the active
+        // theme tokens).
+        let hide_sidebar = matches!(self.phase, Phase::Ready)
             && matches!(
                 self.current(),
                 Some(Route::Player(_) | Route::MangaReader { .. })
             );
-        theme::set_stage(full_stage);
+        let dark_stage =
+            matches!(self.phase, Phase::Ready) && matches!(self.current(), Some(Route::Player(_)));
+        theme::set_stage(dark_stage);
         let body = match &self.phase {
             Phase::Starting => div()
                 .size_full()
@@ -671,7 +676,7 @@ impl Render for Root {
                 "Couldn't open your library",
                 format!("{err}\nDatabase: {}", paths::db_path().display()),
             ),
-            Phase::Ready if full_stage => self.render_page(),
+            Phase::Ready if hide_sidebar => self.render_page(),
             Phase::Ready => {
                 let active = self.current().cloned().unwrap_or(Route::Home);
                 div()

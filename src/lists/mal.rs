@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::http::{self, HttpError};
 use super::oauth::{self, REDIRECT_URI};
 use super::secrets::Tokens;
-use super::{ListStatus, RemoteEntry, Service};
+use super::{AiringStatus, ListStatus, RemoteEntry, Service};
 
 pub const OAUTH: &str = "https://myanimelist.net/v1/oauth2";
 pub const API: &str = "https://api.myanimelist.net/v2";
@@ -99,7 +99,9 @@ pub fn me(api: &str, token: &str) -> Result<(i64, String), HttpError> {
 }
 
 pub fn list_url(api: &str) -> String {
-    format!("{api}/users/@me/animelist?fields=list_status,num_episodes&limit={PAGE}&nsfw=true")
+    format!(
+        "{api}/users/@me/animelist?fields=list_status,num_episodes,status&limit={PAGE}&nsfw=true"
+    )
 }
 
 /// The whole list, following `paging.next` only while it stays on `api`
@@ -170,6 +172,7 @@ fn parse_item(item: &Value) -> Option<RemoteEntry> {
             .as_str()
             .and_then(parse_iso8601)
             .unwrap_or(0),
+        airing_status: node["status"].as_str().and_then(AiringStatus::from_mal),
     })
 }
 
@@ -282,7 +285,7 @@ mod tests {
         assert_eq!(
             next.as_deref(),
             Some(
-                "https://api.myanimelist.net/v2/users/@me/animelist?offset=3&fields=list_status,num_episodes&limit=3"
+                "https://api.myanimelist.net/v2/users/@me/animelist?offset=3&fields=list_status,num_episodes,status&limit=3"
             )
         );
         assert_eq!(entries.len(), 3);
@@ -300,12 +303,16 @@ mod tests {
             "https://cdn.myanimelist.net/images/anime/1015/138006l.jpg"
         );
         assert_eq!(frieren.updated_at, 1_711_188_900);
-        // Unrated (0), unknown length (0), plan to watch.
+        assert_eq!(frieren.airing_status, Some(AiringStatus::Finished));
+        // Unrated (0), unknown length (0), currently airing, plan to watch.
         assert_eq!(entries[1].status, ListStatus::Watching);
         assert_eq!(entries[1].score, None);
         assert_eq!(entries[1].episodes, None);
+        assert_eq!(entries[1].updated_at, 1_732_136_624);
+        assert_eq!(entries[1].airing_status, Some(AiringStatus::Airing));
         assert_eq!(entries[2].status, ListStatus::Planning);
         assert_eq!(entries[2].cover_url, "");
+        assert_eq!(entries[2].airing_status, Some(AiringStatus::Finished));
     }
 
     #[test]
@@ -321,9 +328,11 @@ mod tests {
         assert!(next.is_none());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].remote_id, 2);
+        assert_eq!(entries[0].status, ListStatus::Dropped);
         assert_eq!(entries[0].score, None);
         assert_eq!(entries[0].cover_url, "");
         assert_eq!(entries[0].updated_at, 0);
+        assert_eq!(entries[0].airing_status, None);
         assert!(parse_list_page(&json!(null)).0.is_empty());
     }
 
@@ -391,6 +400,21 @@ mod tests {
             ]
         );
         assert_eq!(update_form(ListStatus::Watching, 3, None).len(), 2);
+        assert_eq!(
+            update_form(ListStatus::Dropped, 5, None),
+            vec![
+                ("status", "dropped".to_string()),
+                ("num_watched_episodes", "5".to_string()),
+            ]
+        );
+        assert_eq!(
+            update_form(ListStatus::Dropped, 5, Some(7.0)),
+            vec![
+                ("status", "dropped".to_string()),
+                ("num_watched_episodes", "5".to_string()),
+                ("score", "7".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -451,7 +475,7 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(
             seen[0].path,
-            "/users/@me/animelist?fields=list_status,num_episodes&limit=1000&nsfw=true"
+            "/users/@me/animelist?fields=list_status,num_episodes,status&limit=1000&nsfw=true"
         );
         assert_eq!(seen[1].path, "/users/@me/animelist?offset=1");
         assert!(

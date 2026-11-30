@@ -1,15 +1,16 @@
-//! Manga title detail page: cover, metadata, description, language selector,
-//! and virtualised chapter list.
+//! Manga series detail page: responsive two-column layout with cover and
+//! metadata sidebar on the left, title/alt names/description/actions and
+//! in-app-only chapter list on the right.
 
-use std::ffi::OsStr;
+use std::collections::HashSet;
 
 use gpui::{
     AnyElement, Context, FocusHandle, FontWeight, IntoElement, ScrollHandle, SharedString, Task,
-    WeakEntity, Window, div, prelude::*, px,
+    WeakEntity, Window, div, prelude::*, px, relative,
 };
 
 use crate::app::{AppState, Root, Route};
-use crate::db::lock;
+use crate::db::{self, lock};
 use crate::manga;
 use crate::mangadex::{self, Chapter, Manga};
 use crate::model::MangaProgress;
@@ -17,17 +18,24 @@ use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::dropdown::dropdown;
 use crate::ui::components::icon::icon;
 use crate::ui::components::image::{rounded_image, shimmer};
-use crate::ui::components::toast;
 use crate::ui::theme;
 
-const COVER_W: f32 = 200.;
-const COVER_H: f32 = 300.;
-const CHAPTER_ROW_H: f32 = 62.;
-const CHAPTER_ROW_GAP: f32 = 4.;
+const LEFT_COL_W: f32 = 240.;
+const COVER_W: f32 = 240.;
+const COVER_H: f32 = 360.;
+const NARROW_BREAKPOINT: f32 = 840.;
+const INITIAL_CHAPTERS_SHOWN: usize = 10;
+const CHAPTER_ROW_H: f32 = 64.;
+const CHAPTER_ROW_GAP: f32 = 6.;
 const CHAPTER_ROW_STRIDE: f32 = CHAPTER_ROW_H + CHAPTER_ROW_GAP;
-/// Conservative bounds on where the chapter list starts below the header.
-const CHAPTER_LIST_MIN_TOP: f32 = 320.;
-const CHAPTER_LIST_MAX_TOP: f32 = 900.;
+/// Conservative bounds on where the chapter list starts vertically.
+const CHAPTER_LIST_MIN_TOP: f32 = 240.;
+const CHAPTER_LIST_MAX_TOP: f32 = 1100.;
+
+/// Window for showing the "NEW" badge on browse cards (< 24 hours).
+pub(crate) const NEW_BROWSE_WINDOW_SECS: i64 = 24 * 60 * 60;
+/// Window for showing the "NEW" badge on series chapter rows (< 7 days).
+pub(crate) const NEW_SERIES_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// Translation languages offered in the chapter language selector.
 pub const LANGUAGES: &[(&str, &str)] = &[
@@ -111,6 +119,7 @@ fn parse_md_link(s: &str, start: usize) -> Option<(&str, usize)> {
     None
 }
 
+/// Used by the reader top bar as well as tests.
 pub(crate) fn format_chapter_heading(chapter: Option<&str>, title: Option<&str>) -> String {
     let num = chapter.map(str::trim).filter(|s| !s.is_empty());
     let title = title.map(str::trim).filter(|s| !s.is_empty());
@@ -122,39 +131,158 @@ pub(crate) fn format_chapter_heading(chapter: Option<&str>, title: Option<&str>)
     }
 }
 
-pub(crate) fn format_date(iso: Option<&str>) -> Option<String> {
-    let iso = iso?.trim();
-    if iso.len() >= 10 && iso.is_char_boundary(10) {
-        Some(iso[..10].to_string())
-    } else if !iso.is_empty() {
-        Some(iso.to_string())
-    } else {
-        None
+/// Compact chapter label for cards and chapter rows: `"Vol. 3 Ch. 12"`,
+/// `"Ch. 1200"`, `"Vol. 1"`, or `"Oneshot"`.
+pub(crate) fn format_chapter_label(volume: Option<&str>, chapter: Option<&str>) -> String {
+    let vol = volume.map(str::trim).filter(|s| !s.is_empty());
+    let ch = chapter.map(str::trim).filter(|s| !s.is_empty());
+    match (vol, ch) {
+        (Some(v), Some(c)) => format!("Vol. {v} Ch. {c}"),
+        (None, Some(c)) => format!("Ch. {c}"),
+        (Some(v), None) => format!("Vol. {v}"),
+        (None, None) => "Oneshot".into(),
     }
 }
 
-pub(crate) fn is_safe_external_url(url: &str) -> bool {
-    url.starts_with("https://")
+/// Derives series type from MangaDex `originalLanguage`.
+pub(crate) fn manga_type_label(original_language: Option<&str>) -> &'static str {
+    match original_language
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("ja") => "Manga",
+        Some("ko") => "Manhwa",
+        Some("zh" | "zh-hk") => "Manhua",
+        _ => "Comic",
+    }
 }
 
-fn format_status_year(status: Option<&str>, year: Option<u16>) -> String {
-    let status = status.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
-        let mut chars = s.chars();
-        match chars.next() {
-            Some(first) => {
-                let mut out = first.to_uppercase().to_string();
-                out.push_str(chars.as_str());
-                out
-            }
-            None => String::new(),
+pub(crate) fn capitalize_word(s: &str) -> String {
+    let s = s.trim();
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = first.to_uppercase().to_string();
+            out.push_str(chars.as_str());
+            out
         }
-    });
-    match (status, year) {
-        (Some(s), Some(y)) => format!("{s} · {y}"),
-        (Some(s), None) => s,
-        (None, Some(y)) => y.to_string(),
-        (None, None) => String::new(),
+        None => String::new(),
     }
+}
+
+/// Formats an ISO-8601 timestamp relative to `now_unix` (e.g. `"3h ago"`, `"2d ago"`).
+pub(crate) fn format_relative_time(iso: Option<&str>, now_unix: i64) -> Option<String> {
+    let then = iso.and_then(mangadex::parse_iso8601)?;
+    let diff = now_unix - then;
+    if diff < 60 {
+        Some("just now".into())
+    } else if diff < 3600 {
+        Some(format!("{}m ago", diff / 60))
+    } else if diff < 86_400 {
+        Some(format!("{}h ago", diff / 3600))
+    } else if diff < 30 * 86_400 {
+        Some(format!("{}d ago", diff / 86_400))
+    } else if diff < 365 * 86_400 {
+        Some(format!("{}mo ago", diff / (30 * 86_400)))
+    } else {
+        Some(format!("{}y ago", diff / (365 * 86_400)))
+    }
+}
+
+/// True when `iso` is strictly less than `max_age_secs` older than `now_unix`
+/// (allowing up to 5 minutes of clock skew into the future).
+pub(crate) fn is_recent_chapter(iso: Option<&str>, now_unix: i64, max_age_secs: i64) -> bool {
+    let Some(then) = iso.and_then(mangadex::parse_iso8601) else {
+        return false;
+    };
+    let age = now_unix - then;
+    (-300..max_age_secs).contains(&age)
+}
+
+/// Small theme-token status indicator: accent dot for ongoing, check icon for
+/// completed, danger dot for hiatus/cancelled.
+pub(crate) fn render_status_indicator(status: Option<&str>) -> Option<AnyElement> {
+    let normalized = status.map(str::trim).map(str::to_ascii_lowercase)?;
+    match normalized.as_str() {
+        "ongoing" => Some(
+            div()
+                .flex_none()
+                .size(px(7.))
+                .rounded_full()
+                .bg(theme::accent())
+                .into_any_element(),
+        ),
+        "completed" => Some(
+            icon("check")
+                .size(px(12.))
+                .text_color(theme::text_dim())
+                .into_any_element(),
+        ),
+        "hiatus" | "cancelled" => Some(
+            div()
+                .flex_none()
+                .size(px(7.))
+                .rounded_full()
+                .bg(theme::danger())
+                .into_any_element(),
+        ),
+        _ => None,
+    }
+}
+
+/// Compact "NEW" pill badge rendered in the active accent colour.
+pub(crate) fn render_new_badge() -> AnyElement {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .py(px(1.5))
+        .rounded(px(4.))
+        .bg(theme::accent())
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::on_accent())
+        .child("NEW")
+        .into_any_element()
+}
+
+fn dedupe_alt_titles(main_title: &str, alt_titles: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let main_norm = main_title.trim().to_ascii_lowercase();
+    if !main_norm.is_empty() {
+        seen.insert(main_norm);
+    }
+    let mut out = Vec::new();
+    for alt in alt_titles {
+        let trimmed = alt.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn is_long_description(desc: &str) -> bool {
+    desc.chars().count() > 260 || desc.lines().count() > 4
+}
+
+/// Filters out unreadable chapters defensively so no external-only or
+/// zero-page chapter is ever listed or opened.
+pub(crate) fn filter_readable_chapters(chapters: Vec<Chapter>) -> Vec<Chapter> {
+    chapters.into_iter().filter(Chapter::readable).collect()
+}
+
+/// Picks the first readable chapter in reading order (ascending).
+pub(crate) fn first_readable_chapter_id(chapters: &[Chapter]) -> Option<String> {
+    chapters
+        .iter()
+        .find(|ch| ch.readable())
+        .map(|ch| ch.id.clone())
 }
 
 enum LoadState<T> {
@@ -167,11 +295,16 @@ pub struct MangaTitlePage {
     manga_id: String,
     root: WeakEntity<Root>,
     manga: LoadState<Manga>,
+    /// Readable chapters in ascending (reading) order.
     chapters: LoadState<Vec<Chapter>>,
     progress: Option<MangaProgress>,
     language: String,
     lang_menu_open: bool,
     lang_focus: FocusHandle,
+    alt_names_open: bool,
+    desc_expanded: bool,
+    sort_newest_first: bool,
+    show_all_chapters: bool,
     title_task: Option<Task<()>>,
     chapters_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
@@ -194,6 +327,10 @@ impl MangaTitlePage {
             language,
             lang_menu_open: false,
             lang_focus: cx.focus_handle(),
+            alt_names_open: false,
+            desc_expanded: false,
+            sort_newest_first: true,
+            show_all_chapters: false,
             title_task: None,
             chapters_task: None,
             progress_task: None,
@@ -254,6 +391,7 @@ impl MangaTitlePage {
         let id = self.manga_id.clone();
         let lang = self.language.clone();
         self.chapters = LoadState::Loading;
+        self.show_all_chapters = false;
         self.chapters_task = Some(cx.spawn(async move |this, cx| {
             let fetched = cx
                 .background_spawn(async move {
@@ -266,7 +404,7 @@ impl MangaTitlePage {
             this.update(cx, |page, cx| {
                 page.chapters_task = None;
                 page.chapters = match fetched {
-                    Ok(list) => LoadState::Ready(list),
+                    Ok(list) => LoadState::Ready(filter_readable_chapters(list)),
                     Err(err) => LoadState::Failed(format!("{err:#}")),
                 };
                 cx.notify();
@@ -311,37 +449,15 @@ impl MangaTitlePage {
             .ok();
     }
 
-    fn open_external(&self, url: &str, cx: &mut Context<Self>) {
-        if !is_safe_external_url(url) {
-            return;
-        }
-        if let Err(err) = crate::opener::open(OsStr::new(url)) {
-            toast::Toast::error(format!("Couldn't open browser: {err}")).show(cx);
-        }
-    }
-
     fn back(&self, cx: &mut Context<Self>) {
         self.root.update(cx, |root, cx| root.back(cx)).ok();
     }
 
-    fn primary_action(&self) -> (SharedString, Option<String>) {
-        if let Some(progress) = &self.progress {
-            let label = match progress
-                .chapter
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-            {
-                Some(ch) => format!("Continue ch. {ch}"),
-                None => "Continue".into(),
-            };
-            return (label.into(), Some(progress.chapter_id.clone()));
-        }
-        let first = match &self.chapters {
-            LoadState::Ready(list) => list.iter().find(|c| c.readable()).map(|c| c.id.clone()),
+    fn first_readable_id(&self) -> Option<String> {
+        match &self.chapters {
+            LoadState::Ready(list) => first_readable_chapter_id(list),
             _ => None,
-        };
-        ("Read".into(), first)
+        }
     }
 
     fn render_back_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -376,199 +492,355 @@ impl MangaTitlePage {
             .into_any_element()
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let skeleton = |w: f32, h: f32, r: f32| {
+    fn render_left_column(&self, manga: &Manga, narrow: bool) -> AnyElement {
+        let light = theme::is_light();
+        let cover = div()
+            .flex_none()
+            .w(px(COVER_W))
+            .h(px(COVER_H))
+            .rounded(px(12.))
+            .bg(theme::raised())
+            .when(light, |d| d.shadow(theme::shadow_md()))
+            .child(match manga.cover_url.as_deref().filter(|u| !u.is_empty()) {
+                Some(url) => rounded_image(url, px(12.), theme::night(), None).into_any_element(),
+                None => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        icon("book-open")
+                            .size(px(40.))
+                            .text_color(theme::text_muted()),
+                    )
+                    .into_any_element(),
+            });
+
+        let detail_row = |label: &'static str, value: AnyElement| -> AnyElement {
             div()
-                .flex_none()
-                .w(px(w))
-                .h(px(h))
-                .rounded(px(r))
-                .overflow_hidden()
-                .child(shimmer())
-        };
-        match &self.manga {
-            LoadState::Loading => div()
                 .flex()
-                .gap(px(28.))
-                .px(theme::gutter())
-                .pb(px(28.))
-                .child(skeleton(COVER_W, COVER_H, 12.))
+                .flex_col()
+                .gap(px(4.))
                 .child(
                     div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .pt(px(8.))
-                        .child(skeleton(340., 34., 8.))
-                        .child(skeleton(200., 16., 6.))
-                        .child(skeleton(520., 72., 8.)),
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_muted())
+                        .child(label),
                 )
+                .child(value)
+                .into_any_element()
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        if !manga.authors.is_empty() {
+            rows.push(detail_row(
+                if manga.authors.len() == 1 {
+                    "AUTHOR"
+                } else {
+                    "AUTHORS"
+                },
+                div()
+                    .text_size(px(theme::SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(manga.authors.join(", "))
+                    .into_any_element(),
+            ));
+        }
+
+        if !manga.tags.is_empty() {
+            rows.push(detail_row(
+                "TAGS",
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(5.))
+                    .children(manga.tags.iter().map(|tag| {
+                        div()
+                            .flex_none()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded_full()
+                            .bg(if light {
+                                theme::track()
+                            } else {
+                                theme::night()
+                            })
+                            .border_1()
+                            .border_color(theme::line())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_dim())
+                            .child(tag.clone())
+                    }))
+                    .into_any_element(),
+            ));
+        }
+
+        rows.push(detail_row(
+            "TYPE",
+            div()
+                .text_size(px(theme::SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child(manga_type_label(manga.original_language.as_deref()))
                 .into_any_element(),
-            LoadState::Failed(err) => div()
+        ));
+
+        if let Some(status) = manga
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rows.push(detail_row(
+                "STATUS",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .children(render_status_indicator(Some(status)))
+                    .child(capitalize_word(status))
+                    .into_any_element(),
+            ));
+        }
+
+        if let Some(year) = manga.year {
+            rows.push(detail_row(
+                "RELEASED",
+                div()
+                    .text_size(px(theme::SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(year.to_string())
+                    .into_any_element(),
+            ));
+        }
+
+        if !manga.content_rating.trim().is_empty() {
+            rows.push(detail_row(
+                "CONTENT RATING",
+                div()
+                    .text_size(px(theme::SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(capitalize_word(&manga.content_rating))
+                    .into_any_element(),
+            ));
+        }
+
+        let details_card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(14.))
+            .rounded(px(10.))
+            .bg(if light {
+                theme::control()
+            } else {
+                theme::raised()
+            })
+            .border_1()
+            .border_color(if light {
+                theme::control_border()
+            } else {
+                theme::line()
+            })
+            .when(light, |d| d.shadow(theme::shadow_sm()))
+            .children(rows);
+
+        let mut col = div().flex().flex_col().gap(px(16.));
+        if narrow {
+            col = col.w_full();
+        } else {
+            col = col.flex_none().w(px(LEFT_COL_W));
+        }
+        col.child(cover).child(details_card).into_any_element()
+    }
+
+    fn render_primary_buttons(&self, cx: &mut Context<Self>) -> AnyElement {
+        let first_id = self.first_readable_id();
+        let mut bar = div().flex().flex_wrap().items_center().gap(px(10.));
+
+        if let Some(progress) = &self.progress {
+            let label: SharedString = match progress
+                .chapter
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                Some(ch) => format!("Continue Ch. {ch}").into(),
+                None => "Continue".into(),
+            };
+            let continue_id = progress.chapter_id.clone();
+            bar = bar.child(
+                button("manga-continue-btn", label)
+                    .kind(ButtonKind::Primary)
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.open_reader(continue_id.clone(), cx);
+                    })),
+            );
+
+            let mut start_btn = button("manga-start-btn", "Read from start")
+                .kind(ButtonKind::Secondary)
+                .disabled(first_id.is_none());
+            if let Some(ch_id) = first_id {
+                start_btn = start_btn.on_click(cx.listener(move |page, _, _, cx| {
+                    page.open_reader(ch_id.clone(), cx);
+                }));
+            }
+            bar = bar.child(start_btn);
+        } else {
+            let mut start_btn = button("manga-start-btn", "Read from start")
+                .kind(ButtonKind::Primary)
+                .disabled(first_id.is_none());
+            if let Some(ch_id) = first_id {
+                start_btn = start_btn.on_click(cx.listener(move |page, _, _, cx| {
+                    page.open_reader(ch_id.clone(), cx);
+                }));
+            }
+            bar = bar.child(start_btn);
+        }
+
+        bar.into_any_element()
+    }
+
+    fn render_right_column(
+        &self,
+        manga: &Manga,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let alt_titles = dedupe_alt_titles(&manga.title, &manga.alt_titles);
+        let description = manga
+            .description
+            .as_deref()
+            .map(strip_md_links)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let alt_section: Option<AnyElement> = (!alt_titles.is_empty()).then(|| {
+            let open = self.alt_names_open;
+            let count = alt_titles.len();
+            div()
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap(px(12.))
-                .px(theme::gutter())
-                .pb(px(28.))
+                .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(theme::SECTION))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child("Couldn't reach MangaDex"),
-                )
-                .child(
-                    div()
+                        .id("manga-alt-names-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .ml(px(-8.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
                         .text_size(px(theme::SMALL))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_dim())
-                        .child(err.clone()),
-                )
-                .child(
-                    button("manga-title-retry", "Try again")
-                        .kind(ButtonKind::Secondary)
-                        .compact()
+                        .hover(|s| s.bg(theme::ghost_hover()).text_color(theme::text()))
                         .on_click(cx.listener(|page, _, _, cx| {
-                            page.load_title(cx);
-                            page.load_chapters(cx);
-                        })),
+                            page.alt_names_open = !page.alt_names_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            icon(if open { "chevron-up" } else { "chevron-down" })
+                                .size(px(14.))
+                                .text_color(theme::text_muted()),
+                        )
+                        .child(format!("Associated names ({count})")),
                 )
-                .into_any_element(),
-            LoadState::Ready(manga) => {
-                let cover = div()
-                    .flex_none()
-                    .w(px(COVER_W))
-                    .h(px(COVER_H))
-                    .rounded(px(12.))
-                    .bg(theme::raised())
-                    .child(match manga.cover_url.as_deref().filter(|u| !u.is_empty()) {
-                        Some(url) => {
-                            rounded_image(url, px(12.), theme::night(), None).into_any_element()
-                        }
-                        None => div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                icon("book-open")
-                                    .size(px(36.))
-                                    .text_color(theme::text_muted()),
-                            )
-                            .into_any_element(),
-                    });
-
-                let authors = if manga.authors.is_empty() {
-                    None
-                } else {
-                    Some(manga.authors.join(", "))
-                };
-                let status_year = format_status_year(manga.status.as_deref(), manga.year);
-                let description = manga
-                    .description
-                    .as_deref()
-                    .map(strip_md_links)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let (primary_label, primary_chapter) = self.primary_action();
-
-                let tags = if manga.tags.is_empty() {
-                    None
-                } else {
-                    Some(
+                .when(open, |d| {
+                    d.child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(manga.tags.iter().map(|tag| {
-                                div()
-                                    .flex_none()
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded(px(999.))
-                                    .bg(theme::raised())
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text_dim())
-                                    .child(tag.clone())
-                            })),
-                    )
-                };
-
-                let mut primary_btn = button("manga-read-primary", primary_label)
-                    .kind(ButtonKind::Primary)
-                    .disabled(primary_chapter.is_none());
-                if let Some(chapter_id) = primary_chapter {
-                    primary_btn = primary_btn.on_click(cx.listener(move |page, _, _, cx| {
-                        page.open_reader(chapter_id.clone(), cx);
-                    }));
-                }
-
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(28.))
-                    .px(theme::gutter())
-                    .pb(px(32.))
-                    .child(cover)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
+                            .w_full()
                             .flex()
                             .flex_col()
-                            .gap(px(12.))
-                            .child(
+                            .gap(px(3.))
+                            .pl(px(12.))
+                            .border_l_2()
+                            .border_color(theme::line())
+                            .children(alt_titles.into_iter().map(|alt| {
                                 div()
-                                    .font_family(theme::DISPLAY_FONT)
-                                    .text_size(px(30.))
-                                    .line_height(px(36.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text())
-                                    .child(manga.title.clone()),
-                            )
-                            .when(authors.is_some() || !status_year.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(10.))
-                                        .text_size(px(theme::SMALL))
-                                        .text_color(theme::text_dim())
-                                        .children(authors.map(|a| {
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::text())
-                                                .child(a)
-                                        }))
-                                        .when(!status_year.is_empty(), |row| {
-                                            row.child(div().child(status_year))
-                                        }),
-                                )
-                            })
-                            .children(tags)
-                            .children(description.map(|desc| {
-                                div()
-                                    .max_w(px(760.))
                                     .text_size(px(theme::SMALL))
-                                    .line_height(px(22.))
                                     .text_color(theme::text_dim())
-                                    .child(desc)
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .pt(px(6.))
-                                    .child(primary_btn),
-                            ),
+                                    .child(alt)
+                            })),
                     )
-                    .into_any_element()
-            }
-        }
+                })
+                .into_any_element()
+        });
+
+        let desc_section: Option<AnyElement> = description.map(|desc| {
+            let long = is_long_description(&desc);
+            let expanded = self.desc_expanded;
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(theme::SMALL))
+                        .line_height(relative(1.55))
+                        .text_color(theme::text_dim())
+                        .when(long && !expanded, |d| d.line_clamp(4))
+                        .child(desc),
+                )
+                .when(long, |d| {
+                    d.child(
+                        div()
+                            .id("manga-desc-toggle")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .ml(px(-6.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::accent())
+                            .hover(|s| s.bg(theme::ghost_hover()))
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.desc_expanded = !page.desc_expanded;
+                                cx.notify();
+                            }))
+                            .child(if expanded { "Show less" } else { "Show more" }),
+                    )
+                })
+                .into_any_element()
+        });
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .font_family(theme::DISPLAY_FONT)
+                    .text_size(px(32.))
+                    .line_height(px(38.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::text())
+                    .child(manga.title.clone()),
+            )
+            .children(alt_section)
+            .children(desc_section)
+            .child(div().pt(px(2.)).child(self.render_primary_buttons(cx)))
+            .child(div().pt(px(12.)).child(self.render_chapters(window, cx)))
+            .into_any_element()
     }
 
     fn render_language_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -605,21 +877,87 @@ impl MangaTitlePage {
         dd.into_any_element()
     }
 
+    fn render_sort_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let newest = self.sort_newest_first;
+        let light = theme::is_light();
+        let pill = |id: &'static str, label: &'static str, selected: bool, target: bool| {
+            let base = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(26.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .child(label);
+            if selected {
+                base.bg(if light {
+                    theme::control()
+                } else {
+                    theme::raised_hover()
+                })
+                .text_color(theme::text())
+                .when(light, |s| s.shadow(theme::shadow_sm()))
+            } else {
+                base.text_color(if light {
+                    theme::text_dim()
+                } else {
+                    theme::text_muted()
+                })
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme::text()))
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    if page.sort_newest_first != target {
+                        page.sort_newest_first = target;
+                        cx.notify();
+                    }
+                }))
+            }
+        };
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(32.))
+            .p(px(3.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .bg(theme::track())
+            .child(pill("sort-newest", "Newest", newest, true))
+            .child(pill("sort-oldest", "Oldest", !newest, false))
+            .into_any_element()
+    }
+
     fn render_chapters(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let count_text = match &self.chapters {
-            LoadState::Ready(list) => Some(format!("{} chapters", list.len())),
+            LoadState::Ready(list) => Some(format!(
+                "{} {}",
+                list.len(),
+                if list.len() == 1 {
+                    "chapter"
+                } else {
+                    "chapters"
+                }
+            )),
             _ => None,
         };
         let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(16.))
+            .gap(px(12.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(theme::line())
             .child(
                 div()
                     .flex()
                     .items_baseline()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .child(
                         div()
                             .font_family(theme::DISPLAY_FONT)
@@ -635,8 +973,17 @@ impl MangaTitlePage {
                             .child(c)
                     })),
             )
-            .child(self.render_language_dropdown(cx));
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.render_sort_toggle(cx))
+                    .child(self.render_language_dropdown(cx)),
+            );
 
+        let now_unix = db::now();
         let body: AnyElement = match &self.chapters {
             LoadState::Loading => div()
                 .flex()
@@ -644,7 +991,7 @@ impl MangaTitlePage {
                 .gap(px(8.))
                 .children((0..6).map(|_| {
                     div()
-                        .w(px(640.))
+                        .w_full()
                         .h(px(CHAPTER_ROW_H))
                         .rounded(px(10.))
                         .overflow_hidden()
@@ -661,7 +1008,7 @@ impl MangaTitlePage {
                     div()
                         .text_size(px(theme::BODY))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text())
+                        .text_color(theme::danger())
                         .child("Couldn't reach MangaDex"),
                 )
                 .child(
@@ -682,14 +1029,29 @@ impl MangaTitlePage {
                 .text_size(px(theme::SMALL))
                 .text_color(theme::text_dim())
                 .child(format!(
-                    "No chapters available in {}.",
+                    "No readable chapters available in {}.",
                     language_label(&self.language)
                 ))
                 .into_any_element(),
             LoadState::Ready(chapters) => {
                 let total = chapters.len();
-                let (vis_start, vis_end) = if total <= 30 {
-                    (0, total)
+                let truncated = !self.show_all_chapters && total > INITIAL_CHAPTERS_SHOWN;
+                let shown_count = if truncated {
+                    INITIAL_CHAPTERS_SHOWN
+                } else {
+                    total
+                };
+
+                let ordered_idx = |pos: usize| -> usize {
+                    if self.sort_newest_first {
+                        total - 1 - pos
+                    } else {
+                        pos
+                    }
+                };
+
+                let (vis_start, vis_end) = if shown_count <= 40 {
+                    (0, shown_count)
                 } else {
                     let mut vh = f32::from(self.scroll.bounds().size.height);
                     if vh <= 1.0 {
@@ -700,24 +1062,41 @@ impl MangaTitlePage {
                     let bottom = (scroll_y + vh - CHAPTER_LIST_MIN_TOP).max(0.0);
                     let first = ((top / CHAPTER_ROW_STRIDE).floor() as usize)
                         .saturating_sub(3)
-                        .min(total);
-                    let last = ((bottom / CHAPTER_ROW_STRIDE).ceil() as usize + 3).min(total);
+                        .min(shown_count);
+                    let last = ((bottom / CHAPTER_ROW_STRIDE).ceil() as usize + 3).min(shown_count);
                     (first, last.max(first))
                 };
+
                 let top_h = vis_start as f32 * CHAPTER_ROW_STRIDE;
-                let bottom_h = (total - vis_end) as f32 * CHAPTER_ROW_STRIDE;
+                let bottom_h = (shown_count - vis_end) as f32 * CHAPTER_ROW_STRIDE;
                 let mut list = div().flex().flex_col();
                 if top_h > 0.0 {
                     list = list.child(div().h(px(top_h)));
                 }
-                list = list.children(
-                    chapters[vis_start..vis_end]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, ch)| self.render_chapter_row(vis_start + i, ch, cx)),
-                );
+                list = list.children((vis_start..vis_end).filter_map(|pos| {
+                    let ch = &chapters[ordered_idx(pos)];
+                    if !ch.readable() {
+                        return None;
+                    }
+                    Some(self.render_chapter_row(pos, ch, now_unix, cx))
+                }));
                 if bottom_h > 0.0 {
                     list = list.child(div().h(px(bottom_h)));
+                }
+                if truncated {
+                    list = list.child(
+                        div().flex().justify_center().pt(px(8.)).child(
+                            button(
+                                "manga-show-all-chapters",
+                                format!("Show all chapters ({total})"),
+                            )
+                            .kind(ButtonKind::Secondary)
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.show_all_chapters = true;
+                                cx.notify();
+                            })),
+                        ),
+                    );
                 }
                 list.into_any_element()
             }
@@ -726,65 +1105,74 @@ impl MangaTitlePage {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .px(theme::gutter())
-            .pb(px(72.))
+            .gap(px(14.))
             .child(header)
             .child(body)
             .into_any_element()
     }
 
-    fn render_chapter_row(&self, index: usize, ch: &Chapter, cx: &mut Context<Self>) -> AnyElement {
-        let readable = ch.readable();
+    fn render_chapter_row(
+        &self,
+        index: usize,
+        ch: &Chapter,
+        now_unix: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let light = theme::is_light();
         let is_progress = self
             .progress
             .as_ref()
             .is_some_and(|p| p.chapter_id == ch.id);
-        let heading = format_chapter_heading(ch.chapter.as_deref(), ch.title.as_deref());
+        let is_new =
+            is_recent_chapter(ch.published_at.as_deref(), now_unix, NEW_SERIES_WINDOW_SECS);
+        let label = format_chapter_label(ch.volume.as_deref(), ch.chapter.as_deref());
+        let title_suffix = ch
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("— {t}"));
+        let rel_time = format_relative_time(ch.published_at.as_deref(), now_unix);
 
         let mut meta_parts: Vec<String> = Vec::new();
         if let Some(group) = ch.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
             meta_parts.push(group.to_string());
         }
-        if let Some(date) = format_date(ch.published_at.as_deref()) {
-            meta_parts.push(date);
-        }
-        if readable {
-            meta_parts.push(format!("{} pages", ch.pages));
-        }
+        meta_parts.push(format!("{} pages", ch.pages));
         let meta = meta_parts.join(" · ");
 
-        let safe_external = ch
-            .external_url
-            .as_deref()
-            .filter(|u| is_safe_external_url(u))
-            .map(str::to_string);
+        let chapter_id = ch.id.clone();
 
-        let mut row = div()
+        let row = div()
             .id(("manga-chapter", index))
             .h(px(CHAPTER_ROW_H))
             .mb(px(CHAPTER_ROW_GAP))
             .px(px(14.))
             .rounded(px(10.))
+            .border_1()
+            .border_color(if is_progress {
+                theme::accent_alpha(0.45)
+            } else if light {
+                theme::control_border().into()
+            } else {
+                theme::line().into()
+            })
+            .bg(if is_progress {
+                theme::accent_alpha(0.09)
+            } else if light {
+                theme::control().into()
+            } else {
+                theme::raised().into()
+            })
             .flex()
             .items_center()
             .justify_between()
             .gap(px(16.))
-            .when(is_progress, |d| d.bg(theme::raised()))
-            .when(readable || safe_external.is_some(), |d| {
-                d.cursor_pointer().hover(|s| s.bg(theme::raised_hover()))
-            });
-
-        if readable {
-            let chapter_id = ch.id.clone();
-            row = row.on_click(cx.listener(move |page, _, _, cx| {
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::control_hover()).border_color(theme::accent()))
+            .on_click(cx.listener(move |page, _, _, cx| {
                 page.open_reader(chapter_id.clone(), cx);
             }));
-        } else if let Some(url) = safe_external.clone() {
-            row = row.on_click(cx.listener(move |page, _, _, cx| {
-                page.open_external(&url, cx);
-            }));
-        }
 
         let left = div()
             .flex_1()
@@ -797,21 +1185,25 @@ impl MangaTitlePage {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .min_w_0()
                     .child(
                         div()
+                            .flex_none()
+                            .text_size(px(theme::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(label),
+                    )
+                    .children(title_suffix.map(|t| {
+                        div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(theme::BODY))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if readable {
-                                theme::text()
-                            } else {
-                                theme::text_dim()
-                            })
-                            .child(heading),
-                    )
+                            .text_size(px(theme::SMALL))
+                            .text_color(theme::text_dim())
+                            .child(t)
+                    }))
+                    .when(is_new, |d| d.child(render_new_badge()))
                     .when(is_progress, |d| {
                         d.child(
                             div()
@@ -819,65 +1211,143 @@ impl MangaTitlePage {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .px(px(8.))
-                                .py(px(2.))
-                                .rounded(px(999.))
-                                .bg(theme::accent())
-                                .text_size(px(11.))
+                                .px(px(7.))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(theme::accent_alpha(0.18))
+                                .border_1()
+                                .border_color(theme::accent())
+                                .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::on_accent())
-                                .child(icon("check").size(px(12.)).text_color(theme::on_accent()))
-                                .child("Read"),
+                                .text_color(theme::text())
+                                .child(icon("bookmark").size(px(10.)).text_color(theme::accent()))
+                                .child("Last read"),
                         )
                     }),
             )
-            .when(!meta.is_empty(), |d| {
-                d.child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(theme::text_muted())
-                        .child(meta),
-                )
-            });
-
-        let right: Option<AnyElement> = if !readable {
-            Some(
+            .child(
                 div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
+                    .truncate()
                     .text_size(px(12.))
                     .text_color(theme::text_muted())
-                    .child("Opens on the publisher's site")
-                    .when(safe_external.is_some(), |d| {
-                        d.child(
-                            icon("external-link")
-                                .size(px(14.))
-                                .text_color(theme::text_muted()),
-                        )
-                    })
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
+                    .child(meta),
+            );
+
+        let right = rel_time.map(|t| {
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(theme::text_muted())
+                .whitespace_nowrap()
+                .child(t)
+        });
 
         row.child(left).children(right).into_any_element()
+    }
+
+    fn render_loading_skeleton(&self, narrow: bool) -> AnyElement {
+        let skel = |w: f32, h: f32, r: f32| {
+            div()
+                .flex_none()
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(r))
+                .overflow_hidden()
+                .child(shimmer())
+        };
+        let left = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .when(!narrow, |d| d.flex_none().w(px(LEFT_COL_W)))
+            .when(narrow, |d| d.w_full())
+            .child(skel(COVER_W, COVER_H, 12.))
+            .child(skel(LEFT_COL_W, 180., 10.));
+        let right = div()
+            .flex_1()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(skel(360., 36., 8.))
+            .child(skel(200., 18., 6.))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(640.))
+                    .h(px(84.))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .child(shimmer()),
+            )
+            .child(skel(160., 44., 8.));
+
+        let mut layout = div().flex().items_start().gap(px(32.));
+        if narrow {
+            layout = layout.flex_col();
+        }
+        layout.child(left).child(right).into_any_element()
     }
 }
 
 impl Render for MangaTitlePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut vw = f32::from(self.scroll.bounds().size.width);
+        if vw <= 1.0 {
+            vw = (f32::from(window.viewport_size().width) - theme::SIDEBAR_WIDTH).max(600.0);
+        }
+        let narrow = vw < NARROW_BREAKPOINT;
+
+        let content: AnyElement = match &self.manga {
+            LoadState::Loading => self.render_loading_skeleton(narrow),
+            LoadState::Failed(err) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(theme::SECTION))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::danger())
+                        .child("Couldn't reach MangaDex"),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::SMALL))
+                        .text_color(theme::text_dim())
+                        .child(err.clone()),
+                )
+                .child(
+                    button("manga-title-retry", "Try again")
+                        .kind(ButtonKind::Secondary)
+                        .compact()
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            page.load_title(cx);
+                            page.load_chapters(cx);
+                        })),
+                )
+                .into_any_element(),
+            LoadState::Ready(manga) => {
+                let mut layout = div().flex().items_start().gap(px(32.)).w_full();
+                if narrow {
+                    layout = layout.flex_col().gap(px(24.));
+                }
+                layout
+                    .child(self.render_left_column(manga, narrow))
+                    .child(self.render_right_column(manga, window, cx))
+                    .into_any_element()
+            }
+        };
+
         div()
             .id("manga-title-page")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(self.render_back_bar(cx))
-            .child(self.render_header(cx))
-            .child(self.render_chapters(window, cx))
+            .child(div().px(theme::gutter()).pb(px(72.)).child(content))
     }
 }
 
@@ -900,7 +1370,7 @@ mod tests {
     }
 
     #[test]
-    fn chapter_heading_and_date_formatting() {
+    fn chapter_heading_and_label_formatting() {
         assert_eq!(
             format_chapter_heading(Some("12"), Some("The Journey")),
             "Ch. 12 — The Journey"
@@ -913,18 +1383,132 @@ mod tests {
         );
         assert_eq!(format_chapter_heading(None, None), "Oneshot");
 
-        assert_eq!(
-            format_date(Some("2024-03-15T12:34:56+00:00")).as_deref(),
-            Some("2024-03-15")
-        );
-        assert_eq!(format_date(None), None);
+        assert_eq!(format_chapter_label(Some("3"), Some("12")), "Vol. 3 Ch. 12");
+        assert_eq!(format_chapter_label(None, Some("1200")), "Ch. 1200");
+        assert_eq!(format_chapter_label(Some(" "), Some("12.5")), "Ch. 12.5");
+        assert_eq!(format_chapter_label(Some("2"), None), "Vol. 2");
+        assert_eq!(format_chapter_label(None, None), "Oneshot");
     }
 
     #[test]
-    fn external_url_requires_https() {
-        assert!(is_safe_external_url("https://mangaplus.shueisha.co.jp/1"));
-        assert!(!is_safe_external_url("http://example.com"));
-        assert!(!is_safe_external_url("file:///etc/passwd"));
-        assert!(!is_safe_external_url("javascript:alert(1)"));
+    fn manga_type_maps_original_language() {
+        assert_eq!(manga_type_label(Some("ja")), "Manga");
+        assert_eq!(manga_type_label(Some("JA")), "Manga");
+        assert_eq!(manga_type_label(Some("ko")), "Manhwa");
+        assert_eq!(manga_type_label(Some("zh")), "Manhua");
+        assert_eq!(manga_type_label(Some("zh-hk")), "Manhua");
+        assert_eq!(manga_type_label(Some("en")), "Comic");
+        assert_eq!(manga_type_label(Some("fr")), "Comic");
+        assert_eq!(manga_type_label(None), "Comic");
+    }
+
+    #[test]
+    fn relative_time_formats_intervals() {
+        // 2026-11-30T12:00:00Z
+        let now = mangadex::parse_iso8601("2026-11-30T12:00:00+00:00").unwrap();
+        assert_eq!(
+            format_relative_time(Some("2026-11-30T11:59:30+00:00"), now).as_deref(),
+            Some("just now")
+        );
+        assert_eq!(
+            format_relative_time(Some("2026-11-30T11:45:00+00:00"), now).as_deref(),
+            Some("15m ago")
+        );
+        assert_eq!(
+            format_relative_time(Some("2026-11-30T09:00:00+00:00"), now).as_deref(),
+            Some("3h ago")
+        );
+        assert_eq!(
+            format_relative_time(Some("2026-11-28T12:00:00+00:00"), now).as_deref(),
+            Some("2d ago")
+        );
+        assert_eq!(
+            format_relative_time(Some("2026-09-15T12:00:00+00:00"), now).as_deref(),
+            Some("2mo ago")
+        );
+        assert_eq!(
+            format_relative_time(Some("2024-11-30T12:00:00+00:00"), now).as_deref(),
+            Some("2y ago")
+        );
+        assert_eq!(format_relative_time(None, now), None);
+        assert_eq!(format_relative_time(Some("not-a-date"), now), None);
+    }
+
+    #[test]
+    fn new_badge_window_boundaries() {
+        let now = mangadex::parse_iso8601("2026-11-30T12:00:00+00:00").unwrap();
+        // Browse (< 24h)
+        assert!(is_recent_chapter(
+            Some("2026-11-29T12:00:01+00:00"),
+            now,
+            NEW_BROWSE_WINDOW_SECS
+        ));
+        assert!(!is_recent_chapter(
+            Some("2026-11-29T12:00:00+00:00"),
+            now,
+            NEW_BROWSE_WINDOW_SECS
+        ));
+        // Series (< 7d)
+        assert!(is_recent_chapter(
+            Some("2026-11-23T12:00:01+00:00"),
+            now,
+            NEW_SERIES_WINDOW_SECS
+        ));
+        assert!(!is_recent_chapter(
+            Some("2026-11-23T12:00:00+00:00"),
+            now,
+            NEW_SERIES_WINDOW_SECS
+        ));
+        assert!(!is_recent_chapter(None, now, NEW_BROWSE_WINDOW_SECS));
+    }
+
+    #[test]
+    fn filters_unreadable_chapters_and_picks_first_readable() {
+        let external = Chapter {
+            id: "ext".into(),
+            chapter: Some("1".into()),
+            pages: 20,
+            external_url: Some("https://publisher.example/1".into()),
+            ..Default::default()
+        };
+        let empty = Chapter {
+            id: "empty".into(),
+            chapter: Some("2".into()),
+            pages: 0,
+            ..Default::default()
+        };
+        let ok1 = Chapter {
+            id: "ok1".into(),
+            chapter: Some("3".into()),
+            pages: 18,
+            ..Default::default()
+        };
+        let ok2 = Chapter {
+            id: "ok2".into(),
+            chapter: Some("4".into()),
+            pages: 22,
+            ..Default::default()
+        };
+
+        let filtered = filter_readable_chapters(vec![external, empty, ok1.clone(), ok2.clone()]);
+        assert_eq!(filtered, vec![ok1, ok2]);
+        assert_eq!(first_readable_chapter_id(&filtered).as_deref(), Some("ok1"));
+        assert_eq!(first_readable_chapter_id(&[]), None);
+    }
+
+    #[test]
+    fn dedupe_alt_titles_drops_main_and_duplicates() {
+        let alts = vec![
+            "Frieren".into(),
+            "葬送のフリーレン".into(),
+            "frieren".into(),
+            "  葬送のフリーレン  ".into(),
+            "".into(),
+            "Sousou no Frieren".into(),
+        ];
+        assert_eq!(
+            dedupe_alt_titles("Frieren", &alts),
+            vec!["葬送のフリーレン", "Sousou no Frieren"]
+        );
     }
 }

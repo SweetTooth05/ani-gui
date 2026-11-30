@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::anyhow;
 use futures::StreamExt;
@@ -20,7 +21,7 @@ use crate::lists::{self, Account, Event, Service};
 use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::icon::icon;
 use crate::ui::components::text_input::{Changed, TextInput};
-use crate::ui::components::toast;
+use crate::ui::components::toast::{self, Toast};
 use crate::ui::theme;
 
 /// Notified (on the UI thread) whenever accounts or imported lists change.
@@ -55,7 +56,7 @@ pub fn start(cx: &mut App) {
     let Some(db) = cx.try_global::<AppState>().map(|s| s.db.clone()) else {
         return;
     };
-    let Some(mut events) = lists::init(db) else {
+    let Some(mut events) = lists::init(db.clone()) else {
         return;
     };
     let changed = cx.new(|_| ListsChanged);
@@ -88,6 +89,33 @@ pub fn start(cx: &mut App) {
                             cx,
                             format!("Your {service} sign-in expired. Connect again in Settings."),
                         ),
+                        Event::AutoDropped {
+                            shows,
+                            threshold_days,
+                        } => {
+                            let msg = auto_drop_toast_message(shows.len(), threshold_days);
+                            Toast::info(msg)
+                                .key("auto-drop")
+                                .action("Undo", move |_, cx| {
+                                    let shows = shows.clone();
+                                    let undone = cx.background_spawn(async move {
+                                        lists::undo_auto_drop(&shows)
+                                    });
+                                    cx.spawn(async move |cx| {
+                                        let result = undone.await;
+                                        cx.update(|cx| match result {
+                                            Ok(()) => toast::info(cx, "Moved back to Watching"),
+                                            Err(err) => toast::error(
+                                                cx,
+                                                format!("Couldn't undo auto-drop: {err:#}"),
+                                            ),
+                                        })
+                                        .ok();
+                                    })
+                                    .detach();
+                                })
+                                .show(cx);
+                        }
                         Event::Changed => {}
                     }
                 }
@@ -100,6 +128,23 @@ pub fn start(cx: &mut App) {
     })
     .detach();
     lists::sync_all_background(false);
+    // For sessions left open across days, check hourly whether the daily
+    // auto-drop cadence is due.
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(3600))
+                .await;
+            let db_check = db.clone();
+            let due = cx
+                .background_spawn(async move { lists::auto_drop_due_now(&db_check) })
+                .await;
+            if due {
+                lists::sync_all_background(false);
+            }
+        }
+    })
+    .detach();
 }
 
 /// Calls `f` whenever list data changes (None before `start`).
@@ -810,6 +855,14 @@ pub(crate) fn route_finished(active: Option<i64>, finished: i64) -> FinishedRout
     }
 }
 
+pub(crate) fn auto_drop_toast_message(count: usize, threshold_days: u32) -> String {
+    if count == 1 {
+        format!("Dropped 1 show you hadn't watched in {threshold_days} days")
+    } else {
+        format!("Dropped {count} shows you hadn't watched in {threshold_days} days")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,6 +872,18 @@ mod tests {
         assert_eq!(route_finished(Some(5), 5), FinishedRoute::Player);
         assert_eq!(route_finished(Some(5), 6), FinishedRoute::Toast);
         assert_eq!(route_finished(None, 5), FinishedRoute::Toast);
+    }
+
+    #[test]
+    fn auto_drop_toast_message_formats_singular_and_plural() {
+        assert_eq!(
+            auto_drop_toast_message(1, 60),
+            "Dropped 1 show you hadn't watched in 60 days"
+        );
+        assert_eq!(
+            auto_drop_toast_message(3, 90),
+            "Dropped 3 shows you hadn't watched in 90 days"
+        );
     }
 
     #[test]

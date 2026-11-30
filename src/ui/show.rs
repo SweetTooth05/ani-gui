@@ -10,10 +10,11 @@ use gpui::{
 };
 
 use crate::anicli::{ResolveOutcome, ResolveScope};
+use crate::anizip::{self, EpisodeInfo};
 use crate::app::{AppState, PlayRequest, Root, ShowRef};
 use crate::db::{self, Db, lock};
 use crate::downloads::DownloadManager;
-use crate::model::{AniListMedia, DlStatus, Mode, Progress, ShowRecord, ShowSummary};
+use crate::model::{AniListMedia, DlStatus, FuzzyDate, Mode, Progress, ShowRecord, ShowSummary};
 use crate::ui::components::button::{ButtonKind, button, segmented};
 use crate::ui::components::chip::{ChipState, chip, icon_chip};
 use crate::ui::components::icon::icon;
@@ -23,7 +24,7 @@ use crate::ui::components::poster::progress_bar;
 use crate::ui::components::text_input::TextInput;
 use crate::ui::components::toast;
 use crate::ui::components::your_list::YourList;
-use crate::ui::metadata::ShowMeta;
+use crate::ui::metadata::{self, ShowMeta};
 use crate::ui::reviews::ReviewsSection;
 use crate::ui::search::SearchFilter;
 use crate::ui::theme;
@@ -43,6 +44,10 @@ const COVER_W: f32 = 200.;
 const COVER_H: f32 = 300.;
 /// About four lines of the 720 px synopsis.
 const SYNOPSIS_CHARS: usize = 360;
+/// Word-clamped episode overview length (2 lines normally, 1 line when a
+/// download error is also shown in the row).
+const EP_OVERVIEW_CHARS: usize = 200;
+const EP_OVERVIEW_CHARS_COMPACT: usize = 110;
 /// Fixed episode row height (99 px thumbnail + 2*10 px padding) and vertical gap.
 const EP_ROW_H: f32 = 119.;
 const EP_ROW_GAP: f32 = 4.;
@@ -222,6 +227,11 @@ pub struct ShowPage {
     pick: Option<Pick>,
     load_task: Option<Task<()>>,
     sync_task: Option<Task<()>>,
+    /// Episode thumbnails, titles, overviews and air dates from ani.zip.
+    anizip: HashMap<String, EpisodeInfo>,
+    /// AniList id for which `anizip` is loading or loaded (switching Sub/Dub keeps it).
+    anizip_id: Option<i64>,
+    anizip_task: Option<Task<()>>,
     range_from: Entity<TextInput>,
     range_to: Entity<TextInput>,
     range_error: Option<String>,
@@ -264,6 +274,9 @@ impl ShowPage {
             pick: None,
             load_task: None,
             sync_task: None,
+            anizip: HashMap::new(),
+            anizip_id: None,
+            anizip_task: None,
             range_from: cx.new(|cx| TextInput::new("From", cx).compact()),
             range_to: cx.new(|cx| TextInput::new("To", cx).compact()),
             range_error: None,
@@ -273,6 +286,7 @@ impl ShowPage {
             your_list: cx.new(YourList::new),
         };
         page.reload(cx);
+        page.ensure_anizip(cx);
         page
     }
 
@@ -337,6 +351,8 @@ impl ShowPage {
                         page.downloads = downloads;
                         page.rebuild(cx);
                         page.ensure_reviews(cx);
+                        page.sync_anizip_to_media(cx);
+                        page.ensure_anizip(cx);
                     }
                     Err(err) if page.loaded.is_some() => {
                         toast::error(cx, format!("Couldn't load {mode} episodes: {err:#}"));
@@ -351,22 +367,34 @@ impl ShowPage {
         cx.notify();
     }
 
+    fn rebuild_episodes_model(&mut self) {
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let episodes = l.episodes_error.is_none().then_some(l.episodes.as_slice());
+        let anizip = (!self.anizip.is_empty()).then_some(&self.anizip);
+        self.model = ShowPageModel::build(
+            &l.show,
+            l.media.as_ref(),
+            anizip,
+            episodes,
+            &l.progress,
+            l.remote_progress,
+            self.mode,
+        );
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let Some(l) = &self.loaded else {
             return;
         };
         self.header =
             PrecomputedHeader::from_parts(&self.target.title, Some(&l.show), l.media.as_ref());
-        let episodes = l.episodes_error.is_none().then_some(l.episodes.as_slice());
-        self.model = ShowPageModel::build(
-            &l.show,
-            l.media.as_ref(),
-            episodes,
-            &l.progress,
-            l.remote_progress,
-            self.mode,
-        );
         let anilist_id = l.media.as_ref().map(|m| m.id).or(l.show.anilist_id);
+        self.rebuild_episodes_model();
+        let Some(l) = &self.loaded else {
+            return;
+        };
         self.your_list
             .update(cx, |list, cx| list.set_show(anilist_id, cx));
         let (from, to) =
@@ -382,6 +410,83 @@ impl ShowPage {
             .and_then(|(ep, _)| l.episodes.iter().position(|e| e == ep))
             .unwrap_or(0);
         self.page = target_index / EPISODE_PAGE;
+    }
+
+    /// Fetches ani.zip episode metadata in the background once the show's
+    /// AniList id is known, without blocking initial page load.
+    fn ensure_anizip(&mut self, cx: &mut Context<Self>) {
+        let anilist_id = self
+            .loaded
+            .as_ref()
+            .and_then(|l| l.media.as_ref().map(|m| m.id).or(l.show.anilist_id))
+            .or(self.target.anilist_id)
+            .or_else(|| self.target.allanime.as_ref().and_then(|s| s.anilist_id))
+            .filter(|&id| id > 0);
+        let Some(id) = anilist_id else {
+            return;
+        };
+        if self.anizip_id == Some(id) {
+            return;
+        }
+        let Some(db) = self.state(cx).map(|s| s.db.clone()) else {
+            return;
+        };
+        self.anizip_id = Some(id);
+        self.anizip_task = Some(cx.spawn(async move |this, cx| {
+            let episodes = cx
+                .background_spawn(async move { anizip::episodes(&db, id) })
+                .await;
+            this.update(cx, |page, cx| {
+                if page.anizip_id != Some(id) {
+                    return;
+                }
+                page.anizip_task = None;
+                page.anizip = episodes;
+                page.rebuild_episodes_model();
+                page.sync_anizip_to_media(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Copies compact ani.zip thumbnails/titles onto the stored `AniListMedia`
+    /// so the player loading screen and Continue Watching cards benefit too.
+    fn sync_anizip_to_media(&mut self, cx: &mut Context<Self>) {
+        if self.anizip.is_empty() {
+            return;
+        }
+        let Some(db) = self.state(cx).map(|s| s.db.clone()) else {
+            return;
+        };
+        let Some(loaded) = self.loaded.as_mut() else {
+            return;
+        };
+        let Some(media) = loaded.media.as_mut() else {
+            return;
+        };
+        if Some(media.id) != self.anizip_id {
+            return;
+        }
+        let thumbs = anizip::to_thumbs(&self.anizip);
+        if thumbs.is_empty() || media.anizip_episodes == thumbs {
+            return;
+        }
+        media.anizip_episodes = thumbs;
+        let record = ShowRecord {
+            summary: loaded.show.clone(),
+            media: Some(media.clone()),
+            updated_at: db::now(),
+        };
+        cx.background_spawn(async move {
+            if let Err(err) = lock(&db).upsert_show(&record) {
+                eprintln!(
+                    "ani-gui: saving ani.zip thumbnails for {}: {err:#}",
+                    record.summary.id
+                );
+            }
+        })
+        .detach();
     }
 
     /// Starts the Reviews section for the loaded show's AniList entry, once
@@ -1214,9 +1319,10 @@ impl ShowPage {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .child(
                         div()
                             .flex()
@@ -1224,6 +1330,13 @@ impl ShowPage {
                             .gap(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("Episode {}", row.ep))
+                            .children(row.air_date.as_deref().map(|d| {
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(theme::text_muted())
+                                    .child(format_air_date(d))
+                            }))
                             .when(row.completed, |d| {
                                 d.child(
                                     div()
@@ -1246,9 +1359,23 @@ impl ShowPage {
                     .children(row.title.clone().map(|t| {
                         div()
                             .text_size(px(14.))
+                            .line_height(relative(1.3))
                             .text_color(theme::text_dim())
                             .truncate()
                             .child(t)
+                    }))
+                    .children(row.overview.as_deref().map(|overview| {
+                        let (clamp, max_chars) = if dl_error.is_some() {
+                            (1, EP_OVERVIEW_CHARS_COMPACT)
+                        } else {
+                            (2, EP_OVERVIEW_CHARS)
+                        };
+                        div()
+                            .text_size(px(12.))
+                            .line_height(relative(1.35))
+                            .text_color(theme::text_muted())
+                            .line_clamp(clamp)
+                            .child(view_models::clamp_words(overview, max_chars))
                     }))
                     .children(dl_error.map(|e| {
                         div()
@@ -1619,10 +1746,40 @@ fn episode_downloads(
     downloads
 }
 
+/// Formats an ISO `"YYYY-MM-DD"` air date like `"Sep 29, 2023"` to match the
+/// show header's `Aired` fact; falls back to the trimmed raw string.
+fn format_air_date(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let date_part = trimmed.get(..10).unwrap_or(trimmed);
+    let mut parts = date_part.split('-');
+    if let (Some(y), Some(m), Some(d), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+        && let (Ok(year), Ok(month), Ok(day)) = (y.parse::<i32>(), m.parse::<u8>(), d.parse::<u8>())
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+    {
+        return metadata::date_label(FuzzyDate {
+            year: Some(year),
+            month: Some(month),
+            day: Some(day),
+        });
+    }
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::MediaTag;
+
+    #[test]
+    fn format_air_date_formats_iso_dates_and_keeps_fallback() {
+        assert_eq!(format_air_date("2023-09-29"), "Sep 29, 2023");
+        assert_eq!(format_air_date("1999-10-20T14:15:00Z"), "Oct 20, 1999");
+        assert_eq!(format_air_date("2025-07-06"), "Jul 6, 2025");
+        assert_eq!(format_air_date("2025-13-01"), "2025-13-01");
+        assert_eq!(format_air_date("TBA"), "TBA");
+    }
 
     fn tag(name: &str, rank: u8, spoiler: bool, category: Option<&str>) -> MediaTag {
         MediaTag {

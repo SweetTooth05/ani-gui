@@ -2,6 +2,7 @@
 //! refresh, and signing in. Takes its database, token store and endpoints
 //! as arguments so tests can run it against a local server.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, MutexGuard};
@@ -12,8 +13,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use super::http::HttpError;
 use super::secrets::{TokenStore, Tokens};
 use super::{
-    ListStatus, PendingPush, RemoteEntry, Service, anilist_sync, entry_for, mal, oauth,
-    progress_push, whole_episode,
+    AiringStatus, AutoDroppedShow, ListStatus, PendingPush, RemoteEntry, Service, anilist_sync,
+    auto_drop_run_due, entry_for, mal, oauth, progress_push, select_auto_drops, whole_episode,
 };
 use crate::db::{self, Db, lock};
 
@@ -66,6 +67,17 @@ pub struct Completed {
     pub pushed: Vec<(Service, Result<()>)>,
     /// The show's AniList id and title, when this completed it and it awaits a rating.
     pub finished: Option<(i64, String)>,
+}
+
+/// What an auto-drop pass did.
+#[derive(Debug, Default)]
+pub struct AutoDropOutcome {
+    /// Shows marked as Dropped, along with the services where they were Watching.
+    pub dropped: Vec<AutoDroppedShow>,
+    /// Each service a drop was queued for, and whether pushing succeeded.
+    pub pushed: Vec<(Service, Result<()>)>,
+    /// Inactivity threshold (days) that triggered the drops.
+    pub threshold_days: u32,
 }
 
 /// A MAL sign-in waiting for the browser's redirect.
@@ -323,8 +335,13 @@ impl Engine<'_> {
                 None => return Ok(()),
             },
         };
-        let (title, cover_url, episodes) = match &existing {
-            Some(e) => (e.title.clone(), e.cover_url.clone(), e.episodes),
+        let (title, cover_url, episodes, airing_status) = match &existing {
+            Some(e) => (
+                e.title.clone(),
+                e.cover_url.clone(),
+                e.episodes,
+                e.airing_status,
+            ),
             None => match db.show_by_anilist_id(p.anilist_id)? {
                 Some(show) => {
                     let media = show.media.as_ref();
@@ -335,9 +352,12 @@ impl Engine<'_> {
                     let title = media
                         .and_then(|m| m.title_english.clone())
                         .unwrap_or_else(|| show.summary.display_title().to_string());
-                    (title, cover, media.and_then(|m| m.episodes))
+                    let airing = media
+                        .and_then(|m| m.status.as_deref())
+                        .and_then(AiringStatus::from_anilist);
+                    (title, cover, media.and_then(|m| m.episodes), airing)
                 }
-                None => (String::new(), String::new(), None),
+                None => (String::new(), String::new(), None, None),
             },
         };
         db.upsert_list_entry(&RemoteEntry {
@@ -352,6 +372,7 @@ impl Engine<'_> {
             title,
             cover_url,
             updated_at: db::now(),
+            airing_status,
         })
     }
 
@@ -445,6 +466,151 @@ impl Engine<'_> {
         }
         lock(self.db).clear_rating_prompt(anilist_id)?;
         Ok(services
+            .into_iter()
+            .map(|s| (s, self.push_pending(s)))
+            .collect())
+    }
+
+    /// Sets a show's list status on every connected service, keeping each
+    /// service's progress and score.
+    pub fn set_status(
+        &self,
+        anilist_id: i64,
+        status: ListStatus,
+    ) -> Result<Vec<(Service, Result<()>)>> {
+        let services = self.connected()?;
+        if services.is_empty() {
+            bail!("Connect MyAnimeList or AniList in Settings to update your list");
+        }
+        let merged = entry_for(self.db, anilist_id);
+        for &service in &services {
+            let own = lock(self.db).list_entry(service, anilist_id)?;
+            let progress = own
+                .as_ref()
+                .map(|e| e.progress)
+                .or_else(|| merged.as_ref().map(|m| m.progress))
+                .unwrap_or(0);
+            let score = if own.is_some() {
+                None
+            } else {
+                merged.as_ref().and_then(|m| m.score)
+            };
+            self.queue(PendingPush {
+                service,
+                anilist_id,
+                status,
+                progress,
+                score,
+            })?;
+        }
+        if status == ListStatus::Dropped {
+            lock(self.db).clear_rating_prompt(anilist_id)?;
+        }
+        Ok(services
+            .into_iter()
+            .map(|s| (s, self.push_pending(s)))
+            .collect())
+    }
+
+    /// Evaluates inactive Watching entries and marks qualifying shows as Dropped
+    /// through the regular sync path. Runs at most once per day once all
+    /// connected accounts have synced at least once.
+    pub fn run_auto_drop(&self, threshold_days: Option<u32>, now: i64) -> Result<AutoDropOutcome> {
+        let Some(days) = threshold_days.filter(|&d| d > 0) else {
+            return Ok(AutoDropOutcome::default());
+        };
+        let (connected, entries, local_watched, fallback_airing) = {
+            let db = lock(self.db);
+            let accounts: Vec<_> = db
+                .list_accounts()?
+                .into_iter()
+                .filter(|a| a.connected())
+                .collect();
+            if accounts.is_empty() || accounts.iter().any(|a| a.last_sync.is_none()) {
+                return Ok(AutoDropOutcome::default());
+            }
+            if !auto_drop_run_due(db.auto_drop_last_run()?, now) {
+                return Ok(AutoDropOutcome::default());
+            }
+            let mut services: Vec<Service> = accounts.into_iter().map(|a| a.service).collect();
+            services.sort();
+            (
+                services,
+                db.list_entries()?,
+                db.local_last_watched_by_anilist_id()?,
+                db.show_airing_status_by_anilist_id()?,
+            )
+        };
+
+        let candidates = select_auto_drops(
+            &entries,
+            &connected,
+            &local_watched,
+            &fallback_airing,
+            Some(days),
+            now,
+        );
+        let mut touched = Vec::new();
+        for show in &candidates {
+            for &service in &show.services {
+                let progress = lock(self.db)
+                    .list_entry(service, show.anilist_id)?
+                    .map_or(0, |e| e.progress);
+                self.queue(PendingPush {
+                    service,
+                    anilist_id: show.anilist_id,
+                    status: ListStatus::Dropped,
+                    progress,
+                    score: None,
+                })?;
+                if !touched.contains(&service) {
+                    touched.push(service);
+                }
+            }
+        }
+        lock(self.db).set_auto_drop_last_run(now)?;
+        touched.sort();
+        let pushed = touched
+            .into_iter()
+            .map(|s| (s, self.push_pending(s)))
+            .collect();
+        Ok(AutoDropOutcome {
+            dropped: candidates,
+            pushed,
+            threshold_days: days,
+        })
+    }
+
+    /// Moves auto-dropped shows back to Watching on the exact services where
+    /// they were dropped, keeping progress and score.
+    pub fn undo_auto_drop(&self, shows: &[AutoDroppedShow]) -> Result<Vec<(Service, Result<()>)>> {
+        let connected: HashSet<Service> = self.connected()?.into_iter().collect();
+        if connected.is_empty() || shows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut touched = Vec::new();
+        for show in shows {
+            for &service in &show.services {
+                if !connected.contains(&service) {
+                    continue;
+                }
+                let progress = lock(self.db)
+                    .list_entry(service, show.anilist_id)?
+                    .map_or(0, |e| e.progress);
+                self.queue(PendingPush {
+                    service,
+                    anilist_id: show.anilist_id,
+                    status: ListStatus::Watching,
+                    progress,
+                    score: None,
+                })?;
+                if !touched.contains(&service) {
+                    touched.push(service);
+                }
+            }
+        }
+        touched.sort();
+        Ok(touched
             .into_iter()
             .map(|s| (s, self.push_pending(s)))
             .collect())
@@ -1048,6 +1214,7 @@ mod tests {
             ep: &ep,
         };
         assert!(engine.rate(1, 8.0).is_err());
+        assert!(engine.set_status(1, ListStatus::Dropped).is_err());
         assert!(
             engine
                 .episode_completed("x", "1")
@@ -1055,5 +1222,300 @@ mod tests {
                 .pushed
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn set_status_drops_and_resumes_keeping_progress_and_score() {
+        let store = MemoryStore::default();
+        let db = setup(&store);
+        {
+            let guard = db.lock().unwrap();
+            guard
+                .upsert_list_entry(&RemoteEntry {
+                    service: Service::Mal,
+                    remote_id: 52991,
+                    anilist_id: Some(154587),
+                    mal_id: Some(52991),
+                    status: ListStatus::Watching,
+                    progress: 7,
+                    score: Some(8.0),
+                    episodes: Some(28),
+                    title: "Sousou no Frieren".into(),
+                    cover_url: "https://img/f.jpg".into(),
+                    updated_at: 100,
+                    airing_status: Some(AiringStatus::Finished),
+                })
+                .unwrap();
+            guard
+                .upsert_list_entry(&RemoteEntry {
+                    service: Service::AniList,
+                    remote_id: 154587,
+                    anilist_id: Some(154587),
+                    mal_id: Some(52991),
+                    status: ListStatus::Watching,
+                    progress: 7,
+                    score: Some(8.5),
+                    episodes: Some(28),
+                    title: "Frieren".into(),
+                    cover_url: "https://img/f.jpg".into(),
+                    updated_at: 100,
+                    airing_status: Some(AiringStatus::Finished),
+                })
+                .unwrap();
+        }
+
+        // Drop on both services: preserves progress and leaves existing scores untouched.
+        let server = Server::start(vec![
+            (200, r#"{"status":"dropped"}"#.into()),
+            (200, r#"{"data":{"SaveMediaListEntry":{"id":1}}}"#.into()),
+        ]);
+        let ep = endpoints(&server.base);
+        let engine = Engine {
+            db: &db,
+            store: &store,
+            ep: &ep,
+        };
+        let results = engine.set_status(154587, ListStatus::Dropped).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|(_, r)| r.is_ok()));
+        let seen = server.finish();
+        assert_eq!(seen[0].method, "PATCH");
+        assert_eq!(seen[0].path, "/anime/52991/my_list_status");
+        assert_eq!(seen[0].body, "status=dropped&num_watched_episodes=7");
+        assert_eq!(
+            body(&seen[1])["variables"],
+            json!({ "mediaId": 154587, "status": "DROPPED", "progress": 7 })
+        );
+        {
+            let guard = db.lock().unwrap();
+            let mal = guard.list_entry(Service::Mal, 154587).unwrap().unwrap();
+            assert_eq!(mal.status, ListStatus::Dropped);
+            assert_eq!(mal.progress, 7);
+            assert_eq!(mal.score, Some(8.0));
+            let al = guard.list_entry(Service::AniList, 154587).unwrap().unwrap();
+            assert_eq!(al.status, ListStatus::Dropped);
+            assert_eq!(al.progress, 7);
+            assert_eq!(al.score, Some(8.5));
+        }
+
+        // Resume back to Watching; if AniList fails, local state is updated and push stays queued.
+        let server = Server::start(vec![
+            (200, r#"{"status":"watching"}"#.into()),
+            (503, r#"{"errors":[{"message":"busy"}]}"#.into()),
+        ]);
+        let ep = endpoints(&server.base);
+        let engine = Engine {
+            db: &db,
+            store: &store,
+            ep: &ep,
+        };
+        let results = engine.set_status(154587, ListStatus::Watching).unwrap();
+        assert!(results[0].1.is_ok());
+        assert!(results[1].1.is_err());
+        let seen = server.finish();
+        assert_eq!(seen[0].body, "status=watching&num_watched_episodes=7");
+        assert_eq!(
+            body(&seen[1])["variables"],
+            json!({ "mediaId": 154587, "status": "CURRENT", "progress": 7 })
+        );
+        let guard = db.lock().unwrap();
+        assert_eq!(
+            guard
+                .list_entry(Service::AniList, 154587)
+                .unwrap()
+                .unwrap()
+                .status,
+            ListStatus::Watching
+        );
+        assert_eq!(
+            guard.pending_list_pushes(Service::AniList).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn run_auto_drop_respects_activity_airing_cadence_and_undo() {
+        use super::super::SECS_PER_DAY;
+        use crate::model::{Mode, Progress};
+
+        let store = MemoryStore::default();
+        let db = setup(&store);
+        let now = db::now();
+        let old = now - 90 * SECS_PER_DAY;
+        let recent = now - 10 * SECS_PER_DAY;
+
+        {
+            let guard = db.lock().unwrap();
+            // Both accounts synced.
+            guard.set_list_synced(Service::Mal, now).unwrap();
+            guard.set_list_synced(Service::AniList, now).unwrap();
+
+            // 1. Stale finished show on both MAL and AniList -> SHOULD DROP.
+            guard.put_id_mapping(5001, Some(1001)).unwrap();
+            for (service, remote_id) in [(Service::Mal, 5001), (Service::AniList, 1001)] {
+                guard
+                    .upsert_list_entry(&RemoteEntry {
+                        service,
+                        remote_id,
+                        anilist_id: Some(1001),
+                        mal_id: Some(5001),
+                        status: ListStatus::Watching,
+                        progress: 4,
+                        score: Some(7.0),
+                        episodes: Some(12),
+                        title: "Stale Show".into(),
+                        cover_url: String::new(),
+                        updated_at: old,
+                        airing_status: Some(AiringStatus::Finished),
+                    })
+                    .unwrap();
+            }
+
+            // 2. Currently airing stale show -> SKIP.
+            guard
+                .upsert_list_entry(&RemoteEntry {
+                    service: Service::AniList,
+                    remote_id: 1002,
+                    anilist_id: Some(1002),
+                    mal_id: None,
+                    status: ListStatus::Watching,
+                    progress: 3,
+                    score: None,
+                    episodes: None,
+                    title: "Airing Show".into(),
+                    cover_url: String::new(),
+                    updated_at: old,
+                    airing_status: Some(AiringStatus::Airing),
+                })
+                .unwrap();
+
+            // 3. Stale remotely, but watched locally recently -> SKIP.
+            guard
+                .upsert_list_entry(&RemoteEntry {
+                    service: Service::AniList,
+                    remote_id: 154587,
+                    anilist_id: Some(154587),
+                    mal_id: Some(52991),
+                    status: ListStatus::Watching,
+                    progress: 8,
+                    score: None,
+                    episodes: Some(28),
+                    title: "Frieren".into(),
+                    cover_url: String::new(),
+                    updated_at: old,
+                    airing_status: Some(AiringStatus::Finished),
+                })
+                .unwrap();
+            guard
+                .save_progress(&Progress {
+                    show_id: "aa1".into(),
+                    mode: Mode::Sub,
+                    ep: "8".into(),
+                    position: 500.0,
+                    duration: 1400.0,
+                    updated_at: recent,
+                })
+                .unwrap();
+
+            // 4. Stale Paused show -> SKIP.
+            guard
+                .upsert_list_entry(&RemoteEntry {
+                    service: Service::AniList,
+                    remote_id: 1003,
+                    anilist_id: Some(1003),
+                    mal_id: None,
+                    status: ListStatus::Paused,
+                    progress: 2,
+                    score: None,
+                    episodes: Some(12),
+                    title: "Paused Show".into(),
+                    cover_url: String::new(),
+                    updated_at: old,
+                    airing_status: Some(AiringStatus::Finished),
+                })
+                .unwrap();
+        }
+
+        // First auto-drop run drops only show 1001 on MAL + AniList.
+        let server = Server::start(vec![
+            (200, r#"{"status":"dropped"}"#.into()),
+            (200, r#"{"data":{"SaveMediaListEntry":{"id":1}}}"#.into()),
+        ]);
+        let ep = endpoints(&server.base);
+        let engine = Engine {
+            db: &db,
+            store: &store,
+            ep: &ep,
+        };
+        let outcome = engine.run_auto_drop(Some(60), now).unwrap();
+        assert_eq!(outcome.threshold_days, 60);
+        assert_eq!(
+            outcome.dropped,
+            vec![AutoDroppedShow {
+                anilist_id: 1001,
+                services: vec![Service::Mal, Service::AniList],
+            }]
+        );
+        assert!(outcome.pushed.iter().all(|(_, r)| r.is_ok()));
+        let seen = server.finish();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].body, "status=dropped&num_watched_episodes=4");
+        assert_eq!(
+            body(&seen[1])["variables"],
+            json!({ "mediaId": 1001, "status": "DROPPED", "progress": 4 })
+        );
+
+        // Running again within 24h is a no-op (daily cadence persisted).
+        let none = Server::start(vec![]);
+        let ep = endpoints(&none.base);
+        let engine = Engine {
+            db: &db,
+            store: &store,
+            ep: &ep,
+        };
+        assert!(
+            engine
+                .run_auto_drop(Some(60), now + 3600)
+                .unwrap()
+                .dropped
+                .is_empty()
+        );
+        assert!(none.finish().is_empty());
+
+        // Undo moves 1001 back to Watching on both services and refreshes updated_at.
+        let server = Server::start(vec![
+            (200, r#"{"status":"watching"}"#.into()),
+            (200, r#"{"data":{"SaveMediaListEntry":{"id":1}}}"#.into()),
+        ]);
+        let ep = endpoints(&server.base);
+        let engine = Engine {
+            db: &db,
+            store: &store,
+            ep: &ep,
+        };
+        let undone = engine.undo_auto_drop(&outcome.dropped).unwrap();
+        assert_eq!(undone.len(), 2);
+        assert!(undone.iter().all(|(_, r)| r.is_ok()));
+        let seen = server.finish();
+        assert_eq!(seen[0].body, "status=watching&num_watched_episodes=4");
+        assert_eq!(
+            body(&seen[1])["variables"],
+            json!({ "mediaId": 1001, "status": "CURRENT", "progress": 4 })
+        );
+
+        // Next day's auto-drop run does NOT immediately re-drop 1001 because its
+        // updated_at was refreshed when Undo moved it back to Watching.
+        let none = Server::start(vec![]);
+        let ep = endpoints(&none.base);
+        let engine = Engine {
+            db: &db,
+            store: &store,
+            ep: &ep,
+        };
+        let next_day = engine
+            .run_auto_drop(Some(60), now + SECS_PER_DAY + 10)
+            .unwrap();
+        assert!(next_day.dropped.is_empty());
+        assert!(none.finish().is_empty());
     }
 }

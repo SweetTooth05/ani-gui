@@ -83,3 +83,26 @@ marks the account disconnected and asks you to connect again.
 **Disconnect** removes the token from the keychain and forgets the imported
 list; your lists on MyAnimeList and AniList are untouched.
 
+## Dropping shows and auto-drop
+
+On any show page whose anime is on your list as **Watching**, **Paused**, or
+**Planning**, the **Your list** section offers a **Drop** button. After a quick
+inline confirmation, ani-gui marks the show as **Dropped** on every connected
+service while keeping your episode progress and score. For shows already marked
+**Dropped**, a **Resume** button moves them back to **Watching**.
+
+In **Settings → Accounts**, **Auto-drop inactive shows** can automatically mark
+finished **Watching** shows as **Dropped** once enough time passes without
+watching them (default **60 days**; configurable to **Off**, **30**, **60**,
+**90**, or **180 days**):
+
+- runs at most once a day after your lists sync;
+- checks the more recent of your remote list's last updated time and your local
+  watch history in ani-gui (entries without any timestamp are left alone);
+- skips currently airing, upcoming, or hiatus shows — waiting for new episodes
+  is not abandoning a show — and never touches **Planning**, **Paused**,
+  **Completed**, or already-**Dropped** entries;
+- shows a single toast with an **Undo** button to move those shows back to
+  **Watching** (which refreshes their updated time so they won't be re-dropped
+  immediately).
+

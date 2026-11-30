@@ -1,7 +1,7 @@
 //! MangaDex API client: manga search/listing, title details, chapter feeds,
 //! at-home page servers, rate limiting, and at-home fetch reports.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,6 +17,9 @@ const REPORT_URL: &str = "https://api.mangadex.network/report";
 const COVER_BASE: &str = "https://uploads.mangadex.org/covers";
 const SEARCH_LIMIT: u32 = 30;
 const FEED_LIMIT: u32 = 500;
+const LATEST_CHAPTERS_LIMIT: u32 = 100;
+const HOT_UPDATES_LIMIT: usize = 12;
+const SHELF_LIMIT: u32 = 12;
 const MAX_FEED_PAGES: usize = 100;
 const MAX_429_RETRIES: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -24,6 +27,8 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 pub const USER_AGENT: &str = concat!("ani-gui/", env!("CARGO_PKG_VERSION"));
 
 const CONTENT_RATINGS: &str = "contentRating[]=safe&contentRating[]=suggestive";
+const READABLE_CHAPTER_FILTER: &str =
+    "includeExternalUrl=0&includeEmptyPages=0&includeFuturePublishAt=0";
 
 static API_LIMITER: LazyLock<Mutex<Limiter>> =
     LazyLock::new(|| Mutex::new(Limiter::new(4, Duration::from_secs(1))));
@@ -71,6 +76,8 @@ pub struct Manga {
     pub anilist_id: Option<i64>,
     pub mal_id: Option<i64>,
     pub content_rating: String,
+    #[serde(default)]
+    pub original_language: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +96,70 @@ pub struct Chapter {
 impl Chapter {
     pub fn readable(&self) -> bool {
         self.external_url.is_none() && self.pages > 0
+    }
+}
+
+/// One chapter returned by `GET /chapter` paired with its parent manga id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterWithManga {
+    pub manga_id: String,
+    pub chapter: Chapter,
+    pub readable_at: Option<String>,
+}
+
+/// A manga paired with its newest readable chapter, used for Hot & Latest updates.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MangaUpdate {
+    pub manga: Manga,
+    pub chapter: Chapter,
+    pub readable_at: Option<String>,
+}
+
+/// Result of one page of latest chapter updates plus follow-ordered hot updates.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesFeed {
+    /// Up to 12 most-followed titles from the batch.
+    pub hot: Vec<MangaUpdate>,
+    /// Titles ordered by their newest chapter's `readableAt` descending.
+    pub latest: Vec<MangaUpdate>,
+    /// Total chapters reported by MangaDex for pagination.
+    pub total_chapters: u32,
+    /// Number of raw chapters returned in this `/chapter` page.
+    pub consumed_chapters: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PopularPeriod {
+    Month,
+    Year,
+    AllTime,
+}
+
+impl PopularPeriod {
+    pub const ALL: &'static [Self] = &[Self::Month, Self::Year, Self::AllTime];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Month => "month",
+            Self::Year => "year",
+            Self::AllTime => "all",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Month => "This month",
+            Self::Year => "This year",
+            Self::AllTime => "All time",
+        }
+    }
+
+    pub fn days(self) -> Option<i64> {
+        match self {
+            Self::Month => Some(30),
+            Self::Year => Some(365),
+            Self::AllTime => None,
+        }
     }
 }
 
@@ -222,10 +293,73 @@ fn search_url(title: Option<&str>, offset: u32) -> String {
 
 fn feed_url(id: &str, lang: &str, offset: u32) -> String {
     format!(
-        "{API_BASE}/manga/{}/feed?translatedLanguage[]={}&order[chapter]=asc&limit={FEED_LIMIT}&offset={offset}&includes[]=scanlation_group&{CONTENT_RATINGS}",
+        "{API_BASE}/manga/{}/feed?translatedLanguage[]={}&order[chapter]=asc&limit={FEED_LIMIT}&offset={offset}&includes[]=scanlation_group&{READABLE_CHAPTER_FILTER}&{CONTENT_RATINGS}",
         percent_encode(id),
         percent_encode(lang),
     )
+}
+
+pub(crate) fn latest_chapters_url(lang: &str, offset: u32, limit: u32) -> String {
+    format!(
+        "{API_BASE}/chapter?limit={limit}&offset={offset}&translatedLanguage[]={}&order[readableAt]=desc&includes[]=manga&includes[]=scanlation_group&{READABLE_CHAPTER_FILTER}&{CONTENT_RATINGS}",
+        percent_encode(lang),
+    )
+}
+
+pub(crate) fn manga_batch_url(ids: &[&str]) -> String {
+    let limit = ids.len().clamp(1, 100);
+    let mut url = format!(
+        "{API_BASE}/manga?limit={limit}&order[followedCount]=desc&includes[]=cover_art&{CONTENT_RATINGS}"
+    );
+    for id in ids.iter().take(100) {
+        url.push_str("&ids[]=");
+        url.push_str(&percent_encode(id));
+    }
+    url
+}
+
+pub(crate) fn popular_url(lang: &str, created_at_since: Option<&str>, limit: u32) -> String {
+    let mut url = format!(
+        "{API_BASE}/manga?limit={limit}&order[followedCount]=desc&hasAvailableChapters=true&availableTranslatedLanguage[]={}&includes[]=cover_art&{CONTENT_RATINGS}",
+        percent_encode(lang),
+    );
+    if let Some(since) = created_at_since.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str("&createdAtSince=");
+        url.push_str(since);
+    }
+    url
+}
+
+pub(crate) fn recently_added_url(lang: &str, limit: u32) -> String {
+    format!(
+        "{API_BASE}/manga?limit={limit}&order[createdAt]=desc&hasAvailableChapters=true&availableTranslatedLanguage[]={}&includes[]=cover_art&{CONTENT_RATINGS}",
+        percent_encode(lang),
+    )
+}
+
+/// Formats `unix_secs` as MangaDex's UTC `YYYY-MM-DDTHH:MM:SS` query parameter.
+pub fn format_utc_datetime(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let h = secs_of_day / 3600;
+    let mi = (secs_of_day % 3600) / 60;
+    let s = secs_of_day % 60;
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}")
+}
+
+/// (year, month, day) of `days` since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
 }
 
 fn localized_opt(v: &Value) -> Option<String> {
@@ -307,6 +441,7 @@ pub fn parse_manga(v: &Value) -> Manga {
         .as_str()
         .unwrap_or_default()
         .to_string();
+    let original_language = non_empty_str(&attrs["originalLanguage"]);
 
     Manga {
         id,
@@ -321,6 +456,7 @@ pub fn parse_manga(v: &Value) -> Manga {
         anilist_id,
         mal_id,
         content_rating,
+        original_language,
     }
 }
 
@@ -358,6 +494,141 @@ pub fn parse_chapter(v: &Value) -> Chapter {
         published_at,
         pages,
         external_url,
+    }
+}
+
+pub fn parse_chapter_with_manga(v: &Value) -> Option<ChapterWithManga> {
+    let manga_id = v["relationships"].as_array().and_then(|rels| {
+        rels.iter()
+            .find(|r| r["type"].as_str() == Some("manga"))
+            .and_then(|r| non_empty_str(&r["id"]))
+    })?;
+    let chapter = parse_chapter(v);
+    let readable_at =
+        non_empty_str(&v["attributes"]["readableAt"]).or_else(|| chapter.published_at.clone());
+    Some(ChapterWithManga {
+        manga_id,
+        chapter,
+        readable_at,
+    })
+}
+
+/// Parses an RFC 3339 / ISO 8601 timestamp (e.g. `2026-11-30T07:15:42+00:00` or
+/// `...Z`) into Unix epoch seconds.
+pub fn parse_iso8601(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (date, rest) = s.split_once('T')?;
+    let mut ymd = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, mo, d) = (ymd.next()??, ymd.next()??, ymd.next()??);
+    let tz_at = rest.find(['Z', 'z', '+', '-'])?;
+    let (time, tz) = rest.split_at(tz_at);
+    let mut hms = time.splitn(3, ':');
+    let h: i64 = hms.next()?.parse().ok()?;
+    let mi: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.split('.').next()?.parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let offset = match tz {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = if tz.starts_with('-') { -1 } else { 1 };
+            let (oh, om) = tz[1..].split_once(':')?;
+            sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60)
+        }
+    };
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec - offset)
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn timestamp_sort_key(iso: Option<&str>) -> Option<i64> {
+    iso.and_then(parse_iso8601)
+}
+
+/// Filters to readable chapters, deduplicates by `manga_id` keeping the newest
+/// `readable_at`, and orders newest-first.
+pub fn dedupe_latest_chapters(entries: Vec<ChapterWithManga>) -> Vec<ChapterWithManga> {
+    let mut best_by_manga: HashMap<String, (usize, Option<i64>, ChapterWithManga)> = HashMap::new();
+    for (idx, entry) in entries.into_iter().enumerate() {
+        if entry.manga_id.is_empty() || !entry.chapter.readable() {
+            continue;
+        }
+        let ts = timestamp_sort_key(entry.readable_at.as_deref());
+        match best_by_manga.get(&entry.manga_id) {
+            Some((_, existing_ts, _)) if *existing_ts >= ts => {}
+            _ => {
+                best_by_manga.insert(entry.manga_id.clone(), (idx, ts, entry));
+            }
+        }
+    }
+    let mut deduped: Vec<(usize, Option<i64>, ChapterWithManga)> =
+        best_by_manga.into_values().collect();
+    deduped.sort_by(|(idx_a, ts_a, _), (idx_b, ts_b, _)| {
+        ts_b.cmp(ts_a).then_with(|| idx_a.cmp(idx_b))
+    });
+    deduped.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
+/// Combines deduped chapters (ordered newest-first) with follow-ordered manga
+/// metadata into Hot updates (follow-ordered, capped at `hot_limit`) and
+/// Latest updates (`readableAt`-ordered).
+pub fn build_updates_feed(
+    deduped: Vec<ChapterWithManga>,
+    follow_ordered_manga: Vec<Manga>,
+    hot_limit: usize,
+    total_chapters: u32,
+    consumed_chapters: u32,
+) -> UpdatesFeed {
+    let chapters_by_manga: HashMap<&str, &ChapterWithManga> = deduped
+        .iter()
+        .map(|entry| (entry.manga_id.as_str(), entry))
+        .collect();
+
+    let hot = follow_ordered_manga
+        .iter()
+        .filter_map(|manga| {
+            let entry = chapters_by_manga.get(manga.id.as_str())?;
+            Some(MangaUpdate {
+                manga: manga.clone(),
+                chapter: entry.chapter.clone(),
+                readable_at: entry.readable_at.clone(),
+            })
+        })
+        .take(hot_limit)
+        .collect();
+
+    let manga_by_id: HashMap<&str, &Manga> = follow_ordered_manga
+        .iter()
+        .map(|manga| (manga.id.as_str(), manga))
+        .collect();
+
+    let latest = deduped
+        .iter()
+        .filter_map(|entry| {
+            let manga = manga_by_id.get(entry.manga_id.as_str())?;
+            Some(MangaUpdate {
+                manga: (*manga).clone(),
+                chapter: entry.chapter.clone(),
+                readable_at: entry.readable_at.clone(),
+            })
+        })
+        .collect();
+
+    UpdatesFeed {
+        hot,
+        latest,
+        total_chapters,
+        consumed_chapters,
     }
 }
 
@@ -494,6 +765,79 @@ pub fn feed(id: &str, lang: &str) -> Result<Vec<Chapter>> {
         }
     }
     Ok(chapters)
+}
+
+/// Fetches a page of latest readable chapters in `lang`, deduplicates by manga
+/// keeping the newest chapter, then fetches cover/metadata in one follow-ordered
+/// batch to populate both Hot updates (top 12 by follows) and Latest updates
+/// (ordered by newest chapter `readableAt`).
+pub fn updates(lang: &str, offset: u32) -> Result<UpdatesFeed> {
+    let url = latest_chapters_url(lang, offset, LATEST_CHAPTERS_LIMIT);
+    let v = api_get(&url, false)?;
+    let arr = v["data"]
+        .as_array()
+        .context("MangaDex latest chapters missing data array")?;
+    let consumed_chapters = arr.len() as u32;
+    let total_chapters = v["total"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(consumed_chapters);
+    let entries: Vec<ChapterWithManga> = arr.iter().filter_map(parse_chapter_with_manga).collect();
+    let deduped = dedupe_latest_chapters(entries);
+    if deduped.is_empty() {
+        return Ok(UpdatesFeed {
+            hot: Vec::new(),
+            latest: Vec::new(),
+            total_chapters,
+            consumed_chapters,
+        });
+    }
+    let ids: Vec<&str> = deduped.iter().map(|e| e.manga_id.as_str()).collect();
+    let batch_url = manga_batch_url(&ids);
+    let manga_resp = api_get(&batch_url, false)?;
+    let manga_list: Vec<Manga> = manga_resp["data"]
+        .as_array()
+        .context("MangaDex manga batch missing data array")?
+        .iter()
+        .map(parse_manga)
+        .collect();
+    Ok(build_updates_feed(
+        deduped,
+        manga_list,
+        HOT_UPDATES_LIMIT,
+        total_chapters,
+        consumed_chapters,
+    ))
+}
+
+/// Popular manga with available chapters in `lang` for the given time period.
+pub fn popular(lang: &str, period: PopularPeriod) -> Result<Vec<Manga>> {
+    let since = period.days().map(|days| {
+        let now = unix_now() as i64;
+        format_utc_datetime(now - days * 86_400)
+    });
+    let url = popular_url(lang, since.as_deref(), SHELF_LIMIT);
+    let v = api_get(&url, false)?;
+    let list = v["data"]
+        .as_array()
+        .context("MangaDex popular missing data array")?
+        .iter()
+        .map(parse_manga)
+        .collect();
+    Ok(list)
+}
+
+/// Recently added manga with available chapters in `lang`.
+pub fn recently_added(lang: &str) -> Result<Vec<Manga>> {
+    let url = recently_added_url(lang, SHELF_LIMIT);
+    let v = api_get(&url, false)?;
+    let list = v["data"]
+        .as_array()
+        .context("MangaDex recently added missing data array")?
+        .iter()
+        .map(parse_manga)
+        .collect();
+    Ok(list)
 }
 
 pub fn at_home(chapter_id: &str) -> Result<AtHome> {
@@ -785,6 +1129,247 @@ mod tests {
         assert!(feed.contains("order[chapter]=asc"));
         assert!(feed.contains("limit=500"));
         assert!(feed.contains("offset=500"));
+        assert!(feed.contains("includeExternalUrl=0"));
+        assert!(feed.contains("includeEmptyPages=0"));
+        assert!(feed.contains("includeFuturePublishAt=0"));
+    }
+
+    #[test]
+    fn browse_url_builders_include_filters_and_params() {
+        let latest = latest_chapters_url("en", 100, 100);
+        assert!(latest.starts_with("https://api.mangadex.org/chapter?"));
+        assert!(latest.contains("limit=100"));
+        assert!(latest.contains("offset=100"));
+        assert!(latest.contains("translatedLanguage[]=en"));
+        assert!(latest.contains("order[readableAt]=desc"));
+        assert!(latest.contains("includes[]=manga"));
+        assert!(latest.contains("includes[]=scanlation_group"));
+        assert!(latest.contains("includeExternalUrl=0"));
+        assert!(latest.contains("includeEmptyPages=0"));
+        assert!(latest.contains("includeFuturePublishAt=0"));
+        assert!(latest.contains("contentRating[]=safe&contentRating[]=suggestive"));
+
+        let batch = manga_batch_url(&["m-1", "m-2"]);
+        assert!(batch.starts_with("https://api.mangadex.org/manga?"));
+        assert!(batch.contains("limit=2"));
+        assert!(batch.contains("order[followedCount]=desc"));
+        assert!(batch.contains("includes[]=cover_art"));
+        assert!(batch.contains("ids[]=m-1"));
+        assert!(batch.contains("ids[]=m-2"));
+        assert!(batch.contains("contentRating[]=safe&contentRating[]=suggestive"));
+
+        let pop_month = popular_url("pt-br", Some("2026-10-31T00:00:00"), 12);
+        assert!(pop_month.contains("order[followedCount]=desc"));
+        assert!(pop_month.contains("hasAvailableChapters=true"));
+        assert!(pop_month.contains("availableTranslatedLanguage[]=pt-br"));
+        assert!(pop_month.contains("createdAtSince=2026-10-31T00:00:00"));
+        assert!(pop_month.contains("includes[]=cover_art"));
+        assert!(pop_month.contains("contentRating[]=safe&contentRating[]=suggestive"));
+
+        let pop_all = popular_url("en", None, 12);
+        assert!(!pop_all.contains("createdAtSince="));
+        assert!(pop_all.contains("availableTranslatedLanguage[]=en"));
+        assert!(pop_all.contains("contentRating[]=safe&contentRating[]=suggestive"));
+
+        let recent = recently_added_url("ja", 12);
+        assert!(recent.contains("order[createdAt]=desc"));
+        assert!(recent.contains("hasAvailableChapters=true"));
+        assert!(recent.contains("availableTranslatedLanguage[]=ja"));
+        assert!(recent.contains("includes[]=cover_art"));
+        assert!(recent.contains("contentRating[]=safe&contentRating[]=suggestive"));
+    }
+
+    #[test]
+    fn format_utc_datetime_formats_mangadex_timestamp() {
+        assert_eq!(format_utc_datetime(0), "1970-01-01T00:00:00");
+        assert_eq!(format_utc_datetime(1_767_225_599), "2025-12-31T23:59:59");
+        assert_eq!(format_utc_datetime(1_767_225_600), "2026-01-01T00:00:00");
+        // Leap day 2024-02-29T12:34:56Z
+        assert_eq!(format_utc_datetime(1_709_210_096), "2024-02-29T12:34:56");
+    }
+
+    #[test]
+    fn parse_manga_original_language_and_old_cache_compat() {
+        let fixture = json!({
+            "id": "ko-1",
+            "attributes": {
+                "title": { "en": "Solo Leveling" },
+                "originalLanguage": "ko",
+                "contentRating": "safe"
+            },
+            "relationships": []
+        });
+        let parsed = parse_manga(&fixture);
+        assert_eq!(parsed.original_language.as_deref(), Some("ko"));
+
+        // Old cached JSON written before `original_language` existed must still deserialize.
+        let legacy_json = json!({
+            "id": "m-old",
+            "title": "Legacy",
+            "alt_titles": [],
+            "description": null,
+            "cover_url": null,
+            "status": "ongoing",
+            "year": 2020,
+            "tags": [],
+            "authors": [],
+            "anilist_id": null,
+            "mal_id": null,
+            "content_rating": "safe"
+        })
+        .to_string();
+        let legacy: Manga = serde_json::from_str(&legacy_json).expect("legacy cache deserializes");
+        assert_eq!(legacy.id, "m-old");
+        assert_eq!(legacy.original_language, None);
+    }
+
+    #[test]
+    fn parse_chapter_with_manga_and_dedupe_orders_hot_and_latest() {
+        let chapters_fixture = json!([
+            {
+                "id": "ch-old-a",
+                "attributes": {
+                    "volume": "1",
+                    "chapter": "10",
+                    "title": "Older",
+                    "translatedLanguage": "en",
+                    "readableAt": "2026-11-30T05:00:00+00:00",
+                    "pages": 20,
+                    "externalUrl": null
+                },
+                "relationships": [
+                    { "id": "manga-a", "type": "manga" },
+                    { "id": "g1", "type": "scanlation_group", "attributes": { "name": "Group A" } }
+                ]
+            },
+            {
+                "id": "ch-new-a",
+                "attributes": {
+                    "volume": "1",
+                    "chapter": "11",
+                    "title": "Newer",
+                    "translatedLanguage": "en",
+                    "readableAt": "2026-11-30T07:00:00+00:00",
+                    "pages": 22,
+                    "externalUrl": null
+                },
+                "relationships": [
+                    { "id": "manga-a", "type": "manga" },
+                    { "id": "g1", "type": "scanlation_group", "attributes": { "name": "Group A" } }
+                ]
+            },
+            {
+                "id": "ch-ext-b",
+                "attributes": {
+                    "chapter": "5",
+                    "translatedLanguage": "en",
+                    "readableAt": "2026-11-30T08:00:00+00:00",
+                    "pages": 18,
+                    "externalUrl": "https://publisher.example/5"
+                },
+                "relationships": [
+                    { "id": "manga-b", "type": "manga" }
+                ]
+            },
+            {
+                "id": "ch-b",
+                "attributes": {
+                    "chapter": "4",
+                    "translatedLanguage": "en",
+                    "readableAt": "2026-11-30T06:00:00+00:00",
+                    "pages": 19,
+                    "externalUrl": null
+                },
+                "relationships": [
+                    { "id": "manga-b", "type": "manga" },
+                    { "id": "g2", "type": "scanlation_group", "attributes": { "name": "Group B" } }
+                ]
+            },
+            {
+                "id": "ch-c",
+                "attributes": {
+                    "chapter": "100",
+                    "translatedLanguage": "en",
+                    "readableAt": "2026-11-30T07:30:00+00:00",
+                    "pages": 16,
+                    "externalUrl": null
+                },
+                "relationships": [
+                    { "id": "manga-c", "type": "manga" }
+                ]
+            }
+        ]);
+
+        let parsed: Vec<ChapterWithManga> = chapters_fixture
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(parse_chapter_with_manga)
+            .collect();
+        assert_eq!(parsed.len(), 5);
+
+        let deduped = dedupe_latest_chapters(parsed);
+        // Ordered by readableAt desc: manga-c (07:30), manga-a (ch-new-a 07:00), manga-b (ch-b 06:00).
+        // External chapter ch-ext-b was dropped, and ch-old-a lost to ch-new-a.
+        assert_eq!(
+            deduped
+                .iter()
+                .map(|e| (e.manga_id.as_str(), e.chapter.id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("manga-c", "ch-c"),
+                ("manga-a", "ch-new-a"),
+                ("manga-b", "ch-b"),
+            ]
+        );
+
+        // Suppose follow-ordered manga response ranks manga-b > manga-a > manga-c.
+        let follow_ordered = vec![
+            Manga {
+                id: "manga-b".into(),
+                title: "Series B".into(),
+                status: Some("ongoing".into()),
+                ..Default::default()
+            },
+            Manga {
+                id: "manga-a".into(),
+                title: "Series A".into(),
+                status: Some("completed".into()),
+                ..Default::default()
+            },
+            Manga {
+                id: "manga-c".into(),
+                title: "Series C".into(),
+                status: Some("ongoing".into()),
+                ..Default::default()
+            },
+        ];
+
+        let feed = build_updates_feed(deduped, follow_ordered, 2, 500, 5);
+        assert_eq!(feed.total_chapters, 500);
+        assert_eq!(feed.consumed_chapters, 5);
+        // Hot follows follow_ordered order and respects hot_limit = 2.
+        assert_eq!(
+            feed.hot
+                .iter()
+                .map(|u| u.manga.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["manga-b", "manga-a"]
+        );
+        assert_eq!(feed.hot[0].chapter.id, "ch-b");
+        assert_eq!(feed.hot[1].chapter.id, "ch-new-a");
+        // Latest follows readableAt descending order.
+        assert_eq!(
+            feed.latest
+                .iter()
+                .map(|u| (u.manga.id.as_str(), u.chapter.id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("manga-c", "ch-c"),
+                ("manga-a", "ch-new-a"),
+                ("manga-b", "ch-b"),
+            ]
+        );
     }
 
     #[test]

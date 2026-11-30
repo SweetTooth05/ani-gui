@@ -15,6 +15,10 @@ pub enum ButtonKind {
     Secondary,
     /// Text only until hovered.
     Ghost,
+    /// Destructive confirmation action: danger fill.
+    Danger,
+    /// Quiet destructive trigger: danger text, tinted hover fill.
+    GhostDanger,
 }
 
 #[derive(IntoElement)]
@@ -82,6 +86,18 @@ impl RenderOnce for Button {
                 theme::text_dim(),
                 theme::text(),
             ),
+            ButtonKind::Danger => (
+                theme::danger().into(),
+                theme::danger_hover().into(),
+                theme::on_danger(),
+                theme::on_danger(),
+            ),
+            ButtonKind::GhostDanger => (
+                gpui::transparent_black(),
+                theme::danger_alpha(if light { 0.10 } else { 0.16 }),
+                theme::danger(),
+                theme::danger(),
+            ),
         };
         let (h, px_x, size) = if self.compact {
             (px(32.), px(14.), px(theme::SMALL))
@@ -103,9 +119,10 @@ impl RenderOnce for Button {
                     .border_color(theme::control_border())
                     .shadow(theme::shadow_sm())
             })
-            .when(light && self.kind == ButtonKind::Primary, |d| {
-                d.shadow(theme::shadow_sm())
-            })
+            .when(
+                light && matches!(self.kind, ButtonKind::Primary | ButtonKind::Danger),
+                |d| d.shadow(theme::shadow_sm()),
+            )
             .text_color(fg)
             .text_size(size)
             .font_weight(FontWeight::SEMIBOLD)

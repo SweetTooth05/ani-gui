@@ -8,7 +8,8 @@
           "medium": "https://cdn.myanimelist.net/images/anime/1015/138006.jpg",
           "large": "https://cdn.myanimelist.net/images/anime/1015/138006l.jpg"
         },
-        "num_episodes": 28
+        "num_episodes": 28,
+        "status": "finished_airing"
       },
       "list_status": {
         "status": "completed",
@@ -25,7 +26,8 @@
         "main_picture": {
           "medium": "https://cdn.myanimelist.net/images/anime/1584/143719.jpg"
         },
-        "num_episodes": 0
+        "num_episodes": 0,
+        "status": "currently_airing"
       },
       "list_status": {
         "status": "watching",
@@ -39,7 +41,8 @@
       "node": {
         "id": 5114,
         "title": "Fullmetal Alchemist: Brotherhood",
-        "num_episodes": 64
+        "num_episodes": 64,
+        "status": "finished_airing"
       },
       "list_status": {
         "status": "plan_to_watch",
@@ -51,6 +54,6 @@
     }
   ],
   "paging": {
-    "next": "https://api.myanimelist.net/v2/users/@me/animelist?offset=3&fields=list_status,num_episodes&limit=3"
+    "next": "https://api.myanimelist.net/v2/users/@me/animelist?offset=3&fields=list_status,num_episodes,status&limit=3"
   }
 }

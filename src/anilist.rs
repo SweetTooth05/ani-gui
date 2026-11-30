@@ -123,6 +123,7 @@ pub fn parse_media(v: &Value) -> AniListMedia {
             .as_array()
             .map(|t| parse_tags(t))
             .unwrap_or_default(),
+        anizip_episodes: HashMap::new(),
     }
 }
 

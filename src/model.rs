@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -122,6 +123,21 @@ pub struct AniListMedia {
     /// most relevant first. Only the detail query asks for them.
     #[serde(default)]
     pub tags: Vec<MediaTag>,
+    /// Compact episode thumbnails and English titles from ani.zip, keyed by
+    /// normalized episode number (e.g. `"1"`, `"12.5"`). Kept lightweight so
+    /// callers holding only `AniListMedia` (player loading screen, Continue
+    /// Watching) benefit without bloating `shows.media_json` with overviews.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub anizip_episodes: HashMap<String, EpisodeThumb>,
+}
+
+/// Compact per-episode title and thumbnail URL stored on [`AniListMedia`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeThumb {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// One of AniList's tags on a show.
@@ -314,6 +330,19 @@ macro_rules! choice {
                 }
             }
         }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(deserializer)?;
+                s.parse().map_err(serde::de::Error::custom)
+            }
+        }
     };
 }
 
@@ -378,8 +407,8 @@ choice!(
 choice!(
     /// How the manga reader displays pages: one page at a time or continuous scroll.
     ReaderMode {
-        Pages = "pages", "Pages";
-        Scroll = "scroll", "Scroll";
+        Pages = "pages", "Single page";
+        Scroll = "scroll", "Long strip";
     }
 );
 
@@ -390,12 +419,49 @@ impl Default for ReaderMode {
     }
 }
 
+choice!(
+    /// Page-turning direction in the manga reader.
+    ReadingDirection {
+        Ltr = "ltr", "Left to right";
+        Rtl = "rtl", "Right to left";
+    }
+);
+
+#[allow(clippy::derivable_impls)]
+impl Default for ReadingDirection {
+    fn default() -> Self {
+        ReadingDirection::Ltr
+    }
+}
+
+choice!(
+    /// How manga pages are scaled to fit the reader viewport.
+    ImageFit {
+        Height = "height", "Fit height";
+        Width = "width", "Fit width";
+    }
+);
+
+#[allow(clippy::derivable_impls)]
+impl Default for ImageFit {
+    fn default() -> Self {
+        ImageFit::Height
+    }
+}
+
 /// Seconds the "Up next" card counts down before autoplaying.
 pub const UP_NEXT_CHOICES: [u32; 4] = [3, 5, 10, 15];
 /// Seconds the player's skip buttons and arrow keys jump.
 pub const SEEK_CHOICES: [u32; 4] = [5, 10, 15, 30];
+/// Days of inactivity before a finished-airing Watching show is auto-dropped (`None` = Off).
+pub const AUTO_DROP_CHOICES: [Option<u32>; 5] = [None, Some(30), Some(60), Some(90), Some(180)];
 
-#[derive(Clone, Debug, PartialEq)]
+fn default_auto_drop_after_days() -> Option<u32> {
+    Some(60)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub mode: Mode,
     pub quality: String,
@@ -426,8 +492,19 @@ pub struct Settings {
     pub manga_language: String,
     /// Request compressed data-saver manga pages from MangaDex at-home.
     pub manga_data_saver: bool,
-    /// Manga reader layout: single-page flipper (default) or vertical scroll.
+    /// Manga reader layout: single-page flipper (default) or vertical long strip.
     pub manga_reader_mode: ReaderMode,
+    /// Manga reading direction: left-to-right (default) or right-to-left.
+    pub manga_reading_direction: ReadingDirection,
+    /// How manga pages fit the viewport: fit height (default) or fit width.
+    pub manga_image_fit: ImageFit,
+    /// Add vertical spacing between pages in Long strip mode (default on).
+    pub manga_strip_gap: bool,
+    /// Show the Latest updates grid on the Manga page in 2 columns (default) or 1 column.
+    pub manga_latest_two_cols: bool,
+    /// Days without watching before a non-airing Watching show is marked Dropped (`None` = Off).
+    #[serde(default = "default_auto_drop_after_days")]
+    pub auto_drop_after_days: Option<u32>,
 }
 
 impl Default for Settings {
@@ -453,6 +530,11 @@ impl Default for Settings {
             manga_language: "en".to_string(),
             manga_data_saver: false,
             manga_reader_mode: ReaderMode::Pages,
+            manga_reading_direction: ReadingDirection::Ltr,
+            manga_image_fit: ImageFit::Height,
+            manga_strip_gap: true,
+            manga_latest_two_cols: true,
+            auto_drop_after_days: default_auto_drop_after_days(),
         }
     }
 }
@@ -572,7 +654,19 @@ mod tests {
             assert_eq!(mode.as_str().parse::<ReaderMode>().ok(), Some(*mode));
             assert!(!mode.label().is_empty());
         }
+        assert_eq!(ReaderMode::Pages.as_str(), "pages");
+        assert_eq!(ReaderMode::Scroll.as_str(), "scroll");
         assert_eq!(ReaderMode::default(), ReaderMode::Pages);
+        for dir in ReadingDirection::ALL {
+            assert_eq!(dir.as_str().parse::<ReadingDirection>().ok(), Some(*dir));
+            assert!(!dir.label().is_empty());
+        }
+        assert_eq!(ReadingDirection::default(), ReadingDirection::Ltr);
+        for fit in ImageFit::ALL {
+            assert_eq!(fit.as_str().parse::<ImageFit>().ok(), Some(*fit));
+            assert!(!fit.label().is_empty());
+        }
+        assert_eq!(ImageFit::default(), ImageFit::Height);
         assert_eq!("my-list".parse::<StartPage>().ok(), Some(StartPage::MyList));
         assert!("Night".parse::<Theme>().is_err());
     }
@@ -590,5 +684,22 @@ mod tests {
         assert_eq!(show.display_title(), "Sousou no Frieren");
         show.english_title = Some("Frieren: Beyond Journey's End".into());
         assert_eq!(show.display_title(), "Frieren: Beyond Journey's End");
+    }
+
+    #[test]
+    fn settings_serde_defaults_and_roundtrip() {
+        let from_empty: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, Settings::default());
+        assert_eq!(from_empty.auto_drop_after_days, Some(60));
+
+        let disabled: Settings = serde_json::from_str(r#"{"auto_drop_after_days": null}"#).unwrap();
+        assert_eq!(disabled.auto_drop_after_days, None);
+
+        let custom: Settings = serde_json::from_str(r#"{"auto_drop_after_days": 90}"#).unwrap();
+        assert_eq!(custom.auto_drop_after_days, Some(90));
+
+        let json = serde_json::to_string(&custom).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, custom);
     }
 }

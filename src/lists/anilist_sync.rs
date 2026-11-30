@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::http::{self, HttpError};
 use super::oauth;
-use super::{ListStatus, RemoteEntry, Service};
+use super::{AiringStatus, ListStatus, RemoteEntry, Service};
 
 pub const API: &str = "https://graphql.anilist.co";
 const AUTHORIZE: &str = "https://anilist.co/api/v2/oauth/authorize";
@@ -24,7 +24,7 @@ const VIEWER_GQL: &str = "query { Viewer { id name } }";
 const LIST_GQL: &str = "query ($userId: Int, $chunk: Int, $perChunk: Int) { \
     MediaListCollection(userId: $userId, type: ANIME, chunk: $chunk, perChunk: $perChunk) { \
     hasNextChunk lists { entries { status progress score(format: POINT_10_DECIMAL) updatedAt \
-    media { id idMal episodes title { romaji english } coverImage { extraLarge large } } } } } }";
+    media { id idMal status episodes title { romaji english } coverImage { extraLarge large } } } } } }";
 
 const MAP_GQL: &str = "query ($ids: [Int]) { Page(perPage: 50) { \
     media(idMal_in: $ids, type: ANIME) { id idMal } } }";
@@ -168,6 +168,9 @@ fn parse_entry(e: &Value) -> Option<RemoteEntry> {
             .filter(|u| u.starts_with("https://"))
             .unwrap_or_default(),
         updated_at: e["updatedAt"].as_i64().unwrap_or(0),
+        airing_status: media["status"]
+            .as_str()
+            .and_then(AiringStatus::from_anilist),
     })
 }
 
@@ -310,13 +313,18 @@ mod tests {
             "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-n1fmjRv4JQUd.jpg"
         );
         assert_eq!(frieren.updated_at, 1_711_000_000);
+        assert_eq!(frieren.airing_status, Some(AiringStatus::Finished));
         // Rewatching counts as watching; unrated is None; romaji fallback.
         assert_eq!(entries[1].status, ListStatus::Watching);
         assert_eq!(entries[1].score, None);
         assert_eq!(entries[1].title, "Dandadan");
         assert_eq!(entries[1].episodes, None);
+        assert_eq!(entries[1].updated_at, 1_732_136_624);
+        assert_eq!(entries[1].airing_status, Some(AiringStatus::Airing));
         assert_eq!(entries[2].status, ListStatus::Paused);
         assert_eq!(entries[2].mal_id, None);
+        assert_eq!(entries[2].updated_at, 1_600_000_000);
+        assert_eq!(entries[2].airing_status, Some(AiringStatus::Airing));
     }
 
     #[test]
@@ -336,6 +344,8 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].progress, 0);
         assert_eq!(entries[0].cover_url, "");
+        assert_eq!(entries[0].updated_at, 0);
+        assert_eq!(entries[0].airing_status, None);
         assert!(parse_collection(&json!({})).0.is_empty());
     }
 
@@ -352,6 +362,14 @@ mod tests {
         assert_eq!(
             save_variables(1, ListStatus::Watching, 3, None),
             json!({ "mediaId": 1, "status": "CURRENT", "progress": 3 })
+        );
+        assert_eq!(
+            save_variables(42, ListStatus::Dropped, 4, None),
+            json!({ "mediaId": 42, "status": "DROPPED", "progress": 4 })
+        );
+        assert_eq!(
+            save_variables(42, ListStatus::Dropped, 4, Some(6.5)),
+            json!({ "mediaId": 42, "status": "DROPPED", "progress": 4, "scoreRaw": 65 })
         );
     }
 

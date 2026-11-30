@@ -18,6 +18,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sidebar page with a **Continue reading** row, title pages with chapter lists
   and translation language selection, and an in-window reader with **Pages**
   (default page flipper) and **Scroll** modes plus a **Data saver** toggle.
+- **Polished manga reader**: chapter and page-grid pickers, in-reader settings
+  popover (and **Manga** section in Settings) for Single page / Long strip,
+  LTR / RTL direction, Fit height / Fit width, strip image gap, and Data saver,
+  plus auto-hiding chrome, Home/End shortcuts, and end-of-chapter / caught-up
+  cards.
+- Episode thumbnails, English titles, air dates and clamped overviews from
+  ani.zip on show pages (with AniList fallback and 1-day caching), also feeding
+  the player loading screen and Continue Watching backdrops.
+
+### Fixed
+- Player controls and cursor now reliably hide after idle playback (including
+  when the pointer rests over the top or bottom bar, leaves the window, toggles
+  fullscreen, or after unpausing, finishing a scrub/volume drag, closing the
+  episodes panel, or switching episodes) and reappear on pointer movement or
+  any key press.
+
+### Changed
+- **Manga browse & series pages**: redesigned the Manga browse page with
+  **Continue reading**, **Hot updates**, tabbed **Popular** (This month / This
+  year / All time), **Recently added**, and a **Latest updates** grid with a
+  persisted 1/2-column toggle and **Load more**; redesigned series pages into a
+  responsive two-column layout with metadata sidebar, collapsible associated
+  names, newest-first chapters with sort toggle and `NEW` / `Last read` badges;
+  excluded external publisher-site chapters so every listed chapter opens in-app.
+- **Drop shows & auto-drop**: mark shows on your list as **Dropped** (or
+  **Resume** dropped shows) from the show page's **Your list** section, synced
+  to MyAnimeList and/or AniList; and optionally auto-drop finished **Watching**
+  shows after a configurable period of inactivity (default 60 days, with an
+  **Undo** toast).
 
 ## [0.0.3] — 2026-11-28
 
