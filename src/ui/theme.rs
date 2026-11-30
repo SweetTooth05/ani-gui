@@ -288,6 +288,29 @@ pub fn accent_alpha(alpha: f32) -> Hsla {
 pub fn danger() -> Rgba {
     rgb(palette().danger)
 }
+pub fn danger_hover() -> Rgba {
+    if is_light() {
+        rgb(0xb01d2b)
+    } else if current_theme() == Theme::Dusk {
+        rgb(0xffa4ae)
+    } else {
+        rgb(0xffa49c)
+    }
+}
+/// Text on `danger`.
+pub fn on_danger() -> Rgba {
+    if is_light() {
+        rgb(0xffffff)
+    } else {
+        rgb(0x280608)
+    }
+}
+/// `danger` at `alpha`, for subtle danger hover fills and tinted chips.
+pub fn danger_alpha(alpha: f32) -> Hsla {
+    let mut c: Hsla = danger().into();
+    c.a = alpha;
+    c
+}
 /// `night` at `alpha`, for page-edge fades.
 pub fn night_alpha(alpha: f32) -> Hsla {
     let mut c: Hsla = night().into();
