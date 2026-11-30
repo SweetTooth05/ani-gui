@@ -7,6 +7,7 @@ pub mod image;
 pub mod pick_dialog;
 pub mod poster;
 pub mod row;
+pub mod stars;
 pub mod text_input;
 pub mod toast;
 pub mod your_list;

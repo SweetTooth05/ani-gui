@@ -103,6 +103,23 @@ gh secret set ANI_GUI_MAL_CLIENT_ID --repo SweetTooth05/ani-gui
 If this secret is unset, releases still build and fall back to asking users for
 their own Client ID in Settings.
 
+### 5. AniList Client ID (optional, for one-click sign-in)
+
+Official releases also bake in an AniList OAuth Client ID (register a client at
+`https://anilist.co/settings/developer` with Redirect URL
+`http://localhost:53682/callback`) via the `ANI_GUI_ANILIST_CLIENT_ID`
+repository secret, passed only to the `Build` step. Because the implicit grant
+uses only the public client ID (no client secret) and is needed while compiling,
+it lives as a repository secret rather than in the `release` signing
+environment:
+
+```sh
+gh secret set ANI_GUI_ANILIST_CLIENT_ID --repo SweetTooth05/ani-gui
+```
+
+If this secret is unset, releases still build and fall back to the PIN flow with
+a user-supplied Client ID in Settings.
+
 ## Cutting a release
 
 1. Pick the version and set it in `Cargo.toml` (`version = "X.Y.Z"`).

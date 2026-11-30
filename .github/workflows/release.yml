@@ -123,9 +123,13 @@ jobs:
       - name: Build
         env:
           ANI_GUI_MAL_CLIENT_ID: ${{ secrets.ANI_GUI_MAL_CLIENT_ID }}
+          ANI_GUI_ANILIST_CLIENT_ID: ${{ secrets.ANI_GUI_ANILIST_CLIENT_ID }}
         run: |
           if [ -z "$ANI_GUI_MAL_CLIENT_ID" ]; then
             echo "::warning::ANI_GUI_MAL_CLIENT_ID is not set; MyAnimeList will require users to supply their own Client ID."
+          fi
+          if [ -z "$ANI_GUI_ANILIST_CLIENT_ID" ]; then
+            echo "::warning::ANI_GUI_ANILIST_CLIENT_ID is not set; AniList will require users to supply their own Client ID."
           fi
           cargo build --release --locked --target "$TARGET"
 

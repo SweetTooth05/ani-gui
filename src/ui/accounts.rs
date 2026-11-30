@@ -10,8 +10,8 @@ use anyhow::anyhow;
 use futures::StreamExt;
 use futures::channel::oneshot;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, FontWeight, Global, IntoElement, SharedString,
-    Subscription, Task, Window, div, prelude::*, px, relative,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FontWeight, Global, IntoElement,
+    SharedString, Subscription, Task, Window, div, prelude::*, px, relative,
 };
 
 use crate::app::AppState;
@@ -30,6 +30,25 @@ struct ListsHost(Entity<ListsChanged>);
 
 impl Global for ListsHost {}
 
+/// The AniList id of the show currently open in the player, if any.
+pub struct ActivePlayer(pub Option<i64>);
+
+impl Global for ActivePlayer {}
+
+/// Delivered to the open player when the show it is playing just finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateNow(pub i64);
+
+/// Emits [`RateNow`] (on the UI thread) when the active player's show finishes.
+pub struct PlayerRating;
+
+impl EventEmitter<RateNow> for PlayerRating {}
+
+/// Global handle to [`PlayerRating`], alongside [`ListsHost`].
+pub struct PlayerRatingHost(pub Entity<PlayerRating>);
+
+impl Global for PlayerRatingHost {}
+
 /// Starts account syncing once the library is open: relays background
 /// events to pages and toasts, and syncs accounts not synced lately.
 pub fn start(cx: &mut App) {
@@ -41,6 +60,9 @@ pub fn start(cx: &mut App) {
     };
     let changed = cx.new(|_| ListsChanged);
     cx.set_global(ListsHost(changed.clone()));
+    let rating = cx.new(|_| PlayerRating);
+    cx.set_global(PlayerRatingHost(rating.clone()));
+    cx.set_global(ActivePlayer(None));
     cx.spawn(async move |cx| {
         while let Some(first) = events.next().await {
             let mut batch = vec![first];
@@ -50,8 +72,17 @@ pub fn start(cx: &mut App) {
             let alive = cx.update(|cx| {
                 for event in batch {
                     match event {
-                        Event::Finished { title } => {
-                            toast::info(cx, format!("You finished {title}. Rate it on its page."))
+                        Event::Finished { anilist_id, title } => {
+                            let active = cx.try_global::<ActivePlayer>().and_then(|p| p.0);
+                            match route_finished(active, anilist_id) {
+                                FinishedRoute::Player => {
+                                    rating.update(cx, |_, cx| cx.emit(RateNow(anilist_id)));
+                                }
+                                FinishedRoute::Toast => toast::info(
+                                    cx,
+                                    format!("You finished {title}. Rate it on its page."),
+                                ),
+                            }
                         }
                         Event::AuthLost(service) => toast::error(
                             cx,
@@ -78,6 +109,17 @@ pub fn observe<V: 'static>(
 ) -> Option<Subscription> {
     let host = cx.try_global::<ListsHost>()?.0.clone();
     Some(cx.observe(&host, move |view, _, cx| f(view, cx)))
+}
+
+/// Calls `f` when a finished-show event is routed to the open player (None before `start`).
+pub fn on_rate_now<V: 'static>(
+    cx: &mut Context<V>,
+    mut f: impl FnMut(&mut V, i64, &mut Context<V>) + 'static,
+) -> Option<Subscription> {
+    let host = cx.try_global::<PlayerRatingHost>()?.0.clone();
+    Some(cx.subscribe(&host, move |view, _, event: &RateNow, cx| {
+        f(view, event.0, cx)
+    }))
 }
 
 /// "just now", "5 minutes ago", "3 hours ago", "2 days ago".
@@ -133,8 +175,8 @@ pub struct AccountsSection {
     awaiting_token: bool,
     /// Services being connected or disconnected.
     working: HashSet<Service>,
-    /// Stops a MAL sign-in waiting for the browser.
-    mal_cancel: Option<Arc<AtomicBool>>,
+    /// Stops a loopback sign-in waiting for the browser, per service.
+    browser_cancel: HashMap<Service, Arc<AtomicBool>>,
     /// Why the last connect failed, per service.
     errors: HashMap<Service, String>,
     /// Client IDs are filled from the database once, not over typing.
@@ -163,7 +205,7 @@ impl AccountsSection {
             token: cx.new(|cx| TextInput::new("Paste the token here", cx)),
             awaiting_token: false,
             working: HashSet::new(),
-            mal_cancel: None,
+            browser_cancel: HashMap::new(),
             errors: HashMap::new(),
             filled: false,
             load_task: None,
@@ -231,6 +273,12 @@ impl AccountsSection {
         }
     }
 
+    fn use_anilist_loopback(&self, cx: &Context<Self>) -> bool {
+        lists::builtin_client_id(Service::AniList).is_some()
+            && !self.custom_open.contains(&Service::AniList)
+            && self.client_id(Service::AniList, cx).is_empty()
+    }
+
     fn toggle_custom(&mut self, service: Service, cx: &mut Context<Self>) {
         if self.custom_open.remove(&service) {
             if let Some(input) = self.client_ids.get(&service) {
@@ -263,6 +311,7 @@ impl AccountsSection {
             });
         if let Err(err) = spawned {
             self.working.remove(&service);
+            self.browser_cancel.remove(&service);
             self.errors
                 .insert(service, format!("Couldn't start: {err}"));
             return;
@@ -273,6 +322,7 @@ impl AccountsSection {
                 .unwrap_or_else(|_| Err(anyhow!("stopped unexpectedly")));
             this.update(cx, |section, cx| {
                 section.working.remove(&service);
+                section.browser_cancel.remove(&service);
                 match result {
                     Ok(value) => done(section, value, cx),
                     Err(err) => {
@@ -292,13 +342,24 @@ impl AccountsSection {
         match service {
             Service::Mal => {
                 let cancel = Arc::new(AtomicBool::new(false));
-                self.mal_cancel = Some(cancel.clone());
+                self.browser_cancel.insert(service, cancel.clone());
                 self.run(
                     service,
                     move || lists::connect_mal(&client_id, cancel),
-                    |section, name, cx| {
-                        section.mal_cancel = None;
+                    |_, name, cx| {
                         toast::info(cx, format!("Connected to MyAnimeList as {name}"));
+                    },
+                    cx,
+                );
+            }
+            Service::AniList if self.use_anilist_loopback(cx) => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.browser_cancel.insert(service, cancel.clone());
+                self.run(
+                    service,
+                    move || lists::connect_anilist_loopback(cancel),
+                    |_, name, cx| {
+                        toast::info(cx, format!("Connected to AniList as {name}"));
                     },
                     cx,
                 );
@@ -320,16 +381,12 @@ impl AccountsSection {
     }
 
     fn cancel(&mut self, service: Service, cx: &mut Context<Self>) {
-        match service {
-            Service::Mal => {
-                if let Some(cancel) = self.mal_cancel.take() {
-                    cancel.store(true, Ordering::SeqCst);
-                }
-            }
-            Service::AniList => {
-                self.awaiting_token = false;
-                self.token.update(cx, |input, cx| input.set_text("", cx));
-            }
+        if let Some(cancel) = self.browser_cancel.remove(&service) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if service == Service::AniList {
+            self.awaiting_token = false;
+            self.token.update(cx, |input, cx| input.set_text("", cx));
         }
         cx.notify();
     }
@@ -498,7 +555,7 @@ impl AccountsSection {
         let has_builtin = lists::builtin_client_id(service).is_some();
         let show_custom = !has_builtin || self.custom_open.contains(&service);
         let has_id = !self.client_id(service, cx).is_empty();
-        let waiting_browser = working && service == Service::Mal && self.mal_cancel.is_some();
+        let waiting_browser = working && self.browser_cancel.contains_key(&service);
         let pasting = service == Service::AniList && self.awaiting_token;
 
         let connect_btn = |disabled: bool| {
@@ -739,9 +796,30 @@ fn open_page(url: &'static str, cx: &mut App) {
     .detach();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinishedRoute {
+    Player,
+    Toast,
+}
+
+pub(crate) fn route_finished(active: Option<i64>, finished: i64) -> FinishedRoute {
+    if active == Some(finished) {
+        FinishedRoute::Player
+    } else {
+        FinishedRoute::Toast
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_finished_cases() {
+        assert_eq!(route_finished(Some(5), 5), FinishedRoute::Player);
+        assert_eq!(route_finished(Some(5), 6), FinishedRoute::Toast);
+        assert_eq!(route_finished(None, 5), FinishedRoute::Toast);
+    }
 
     #[test]
     fn ago_reads_naturally() {

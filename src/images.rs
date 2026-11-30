@@ -111,8 +111,82 @@ fn fetch_and_decode(job: &Job) -> Result<Arc<RenderImage>> {
 }
 
 fn decode_render_image(bytes: &[u8]) -> Result<Arc<RenderImage>> {
+    let (img, _, _) = decode_render_image_with_size(bytes)?;
+    Ok(img)
+}
+
+/// Decodes image bytes into a GPUI [`RenderImage`] along with its pixel
+/// `(width, height)`.
+pub fn decode_render_image_with_size(bytes: &[u8]) -> Result<(Arc<RenderImage>, u32, u32)> {
     let bgra = decode_bgra(bytes)?;
-    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+    let (w, h) = (bgra.width(), bgra.height());
+    Ok((
+        Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])),
+        w,
+        h,
+    ))
+}
+
+/// Decodes an image keyed by `cache_id` from `cache_dir`, calling `fetch` on a
+/// miss and saving the downloaded bytes atomically for subsequent reads.
+pub fn load_bytes_cached(
+    cache_id: &str,
+    cache_dir: &Path,
+    fetch: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<(Arc<RenderImage>, u32, u32)> {
+    let key = cache_key(cache_id);
+    let path = cache_dir.join(&key);
+    if let Ok(bytes) = fs::read(&path)
+        && !bytes.is_empty()
+    {
+        match decode_render_image_with_size(&bytes) {
+            Ok(decoded) => return Ok(decoded),
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    let bytes = fetch()?;
+    if bytes.is_empty() {
+        bail!("empty image for {cache_id}");
+    }
+    let decoded =
+        decode_render_image_with_size(&bytes).with_context(|| format!("decoding {cache_id}"))?;
+    if let Err(err) = save_atomic(cache_dir, &key, &bytes) {
+        eprintln!("ani-gui: caching image {cache_id}: {err:#}");
+    }
+    Ok(decoded)
+}
+
+/// Deletes the oldest files in `dir` (by modification time) until the rest
+/// fit in `max_bytes`. Missing directories and unreadable entries are skipped.
+pub fn prune_dir(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 fn decode_bgra(bytes: &[u8]) -> Result<image::RgbaImage> {
@@ -243,6 +317,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prune_dir_removes_oldest_first() {
+        let dir = std::env::temp_dir().join(format!("ani-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        for (i, name) in ["old", "mid", "new"].iter().enumerate() {
+            let path = dir.join(name);
+            fs::write(&path, vec![0u8; 100]).unwrap();
+            let f = fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(base + std::time::Duration::from_secs(i as u64 * 10))
+                .unwrap();
+        }
+        prune_dir(&dir, 250);
+        assert!(!dir.join("old").exists());
+        assert!(dir.join("mid").exists() && dir.join("new").exists());
+        prune_dir(&dir, 1000);
+        assert!(dir.join("mid").exists());
+        prune_dir(&dir.join("missing"), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn cache_key_stable_and_keeps_ext() {
         assert_eq!(cache_key("a"), "af63dc4c8601ec8c");
         let url = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-qQTzQnEJJ3oB.jpg";
@@ -286,5 +382,33 @@ mod tests {
         src.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let bgra = decode_bgra(&png.into_inner()).unwrap();
         assert_eq!(bgra.get_pixel(0, 0).0, [0x33, 0x22, 0x11, 0xff]);
+    }
+
+    #[test]
+    fn load_bytes_cached_writes_and_reuses_disk_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("ani-gui-load-bytes-cached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut src = image::RgbaImage::new(3, 2);
+        src.put_pixel(0, 0, image::Rgba([0xaa, 0xbb, 0xcc, 0xff]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        src.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+
+        let mut calls = 0;
+        let (_, w, h) = load_bytes_cached("manga/ch1/page1.png", &dir, || {
+            calls += 1;
+            Ok(bytes.clone())
+        })
+        .unwrap();
+        assert_eq!((calls, w, h), (1, 3, 2));
+
+        let (_, w2, h2) = load_bytes_cached("manga/ch1/page1.png", &dir, || {
+            calls += 1;
+            bail!("should not re-fetch")
+        })
+        .unwrap();
+        assert_eq!((calls, w2, h2), (1, 3, 2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,11 +11,12 @@ use crate::ui::theme;
 use crate::updater::{self, SidebarTone, UpdateAction};
 
 /// (label, icon, route).
-const ITEMS: [(&str, &str, Route); 6] = [
+const ITEMS: [(&str, &str, Route); 7] = [
     ("Home", "house", Route::Home),
     ("Search", "search", Route::Search),
     ("My List", "bookmark", Route::MyList),
     ("Calendar", "calendar", Route::Calendar),
+    ("Manga", "book-open", Route::Manga),
     ("Downloads", "download", Route::Downloads),
     ("Settings", "settings", Route::Settings),
 ];

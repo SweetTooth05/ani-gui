@@ -4,7 +4,7 @@
 //! when no account is connected.
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, Subscription, Task, Window, div, prelude::*, px,
+    Context, Entity, FontWeight, IntoElement, Subscription, Task, Window, div, prelude::*, px,
     relative,
 };
 
@@ -12,8 +12,8 @@ use crate::app::AppState;
 use crate::lists::{self, ListEntry, ListStatus, Service};
 use crate::ui::accounts;
 use crate::ui::components::button::{ButtonKind, button};
-use crate::ui::components::icon::icon;
 use crate::ui::components::poster::ui_progress_bar;
+use crate::ui::components::stars::{StarEvent, StarPicker};
 use crate::ui::components::toast;
 use crate::ui::theme;
 
@@ -26,23 +26,25 @@ struct Loaded {
 pub struct YourList {
     anilist_id: Option<i64>,
     loaded: Option<Loaded>,
-    /// The star under the pointer, for the picker's preview.
-    hovered: Option<u8>,
-    /// A score being sent, shown straight away.
-    saving: Option<u8>,
+    stars: Entity<StarPicker>,
     load_task: Option<Task<()>>,
     _changed: Option<Subscription>,
+    _star_sub: Subscription,
 }
 
 impl YourList {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let stars = cx.new(|cx| StarPicker::new(None, cx));
+        let star_sub = cx.subscribe(&stars, |list, _, event: &StarEvent, cx| match *event {
+            StarEvent::Picked(score) => list.rate(score, cx),
+        });
         YourList {
             anilist_id: None,
             loaded: None,
-            hovered: None,
-            saving: None,
+            stars,
             load_task: None,
             _changed: accounts::observe(cx, |list: &mut Self, cx| list.reload(cx)),
+            _star_sub: star_sub,
         }
     }
 
@@ -51,6 +53,10 @@ impl YourList {
     pub fn set_show(&mut self, anilist_id: Option<i64>, cx: &mut Context<Self>) {
         if self.anilist_id != anilist_id {
             self.loaded = None;
+            self.stars.update(cx, |stars, cx| {
+                stars.set_current(None, cx);
+                stars.set_saving(None, cx);
+            });
         }
         self.anilist_id = anilist_id;
         self.reload(cx);
@@ -79,7 +85,10 @@ impl YourList {
                 .await;
             this.update(cx, |list, cx| {
                 if list.anilist_id == Some(id) {
+                    let score = loaded.entry.as_ref().and_then(|e| e.score);
                     list.loaded = Some(loaded);
+                    list.stars
+                        .update(cx, |stars, cx| stars.set_current(score, cx));
                     cx.notify();
                 }
             })
@@ -91,13 +100,14 @@ impl YourList {
         let Some(id) = self.anilist_id else {
             return;
         };
-        self.saving = Some(score);
-        cx.notify();
+        self.stars
+            .update(cx, |stars, cx| stars.set_saving(Some(score), cx));
         let sent = cx.background_spawn(async move { lists::rate(id, f32::from(score)) });
         cx.spawn(async move |this, cx| {
             let result = sent.await;
             this.update(cx, |list, cx| {
-                list.saving = None;
+                list.stars
+                    .update(cx, |stars, cx| stars.set_saving(None, cx));
                 match result {
                     Ok(()) => toast::info(cx, format!("Rated {score}/10")),
                     Err(err) => toast::error(cx, format!("Couldn't send your rating: {err:#}")),
@@ -123,73 +133,6 @@ impl YourList {
             }
         })
         .detach();
-    }
-
-    fn stars(&self, current: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
-        let shown = self
-            .hovered
-            .or(self.saving)
-            .or(current.map(|s| s.round().clamp(0.0, 10.0) as u8))
-            .unwrap_or(0);
-        let label = match (self.saving, current) {
-            (Some(s), _) => format!("{s}/10"),
-            (None, Some(s)) if s.fract() == 0.0 => format!("{s:.0}/10"),
-            (None, Some(s)) => format!("{s:.1}/10"),
-            (None, None) => "Not rated".into(),
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .child(
-                div()
-                    .id("your-list-stars")
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .on_hover(cx.listener(|list, hovered: &bool, _, cx| {
-                        if !hovered {
-                            list.hovered = None;
-                            cx.notify();
-                        }
-                    }))
-                    .children((1..=10u8).map(|n| {
-                        let lit = n <= shown;
-                        div()
-                            .id(("your-list-star", n as usize))
-                            .p(px(3.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::wash()))
-                            .on_hover(cx.listener(move |list, hovered: &bool, _, cx| {
-                                if *hovered && list.hovered != Some(n) {
-                                    list.hovered = Some(n);
-                                    cx.notify();
-                                }
-                            }))
-                            .on_click(cx.listener(move |list, _, _, cx| list.rate(n, cx)))
-                            .child(icon("star").size(px(22.)).text_color(if lit {
-                                theme::accent()
-                            } else {
-                                theme::text_muted()
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .min_w(px(64.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if self.hovered.is_some() || current.is_some() {
-                        theme::text()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .child(match self.hovered {
-                        Some(n) => format!("{n}/10"),
-                        None => label,
-                    }),
-            )
-            .into_any_element()
     }
 }
 
@@ -289,7 +232,7 @@ impl Render for YourList {
                     });
                 let completed = entry.status == ListStatus::Completed;
                 let rating = completed.then(|| {
-                    let picker = self.stars(entry.score, cx);
+                    let picker = self.stars.clone();
                     if loaded.ask_rating && entry.score.is_none() {
                         div()
                             .flex()

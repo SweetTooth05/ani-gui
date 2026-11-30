@@ -49,6 +49,23 @@ Client ID** to use your own app instead:
 
 ## AniList
 
+Official releases ship with a built-in AniList Client ID:
+
+1. Open **Settings → Accounts → AniList** and press **Connect**.
+2. Approve access in the browser that opens. ani-gui listens on
+   `127.0.0.1:53682` for up to five minutes to receive the redirect; when the
+   page says you can close the tab, you're connected.
+
+If port 53682 is taken by another sign-in or program, wait for it to finish or
+close it and try again.
+
+### Building from source or using your own Client ID
+
+Source builds don't include a built-in Client ID (unless
+`ANI_GUI_ANILIST_CLIENT_ID` is set at compile time). On official builds, you can
+also click **Use custom Client ID** to use your own client with AniList's PIN
+flow:
+
 1. Go to [anilist.co/settings/developer](https://anilist.co/settings/developer)
    and choose **Create New Client**.
 2. Set the **Redirect URL** to exactly:

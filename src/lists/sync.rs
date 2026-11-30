@@ -64,8 +64,8 @@ pub struct Completed {
     /// Each service a change was queued for, and whether it went through
     /// (failed ones stay queued).
     pub pushed: Vec<(Service, Result<()>)>,
-    /// The show's title, when this completed it and it awaits a rating.
-    pub finished: Option<String>,
+    /// The show's AniList id and title, when this completed it and it awaits a rating.
+    pub finished: Option<(i64, String)>,
 }
 
 /// A MAL sign-in waiting for the browser's redirect.
@@ -414,7 +414,7 @@ impl Engine<'_> {
         let rated = merged.is_some_and(|e| e.score.is_some());
         let finished = if finished && !rated {
             lock(self.db).add_rating_prompt(anilist_id)?;
-            Some(record.summary.display_title().to_string())
+            Some((anilist_id, record.summary.display_title().to_string()))
         } else {
             None
         };
@@ -710,7 +710,7 @@ mod tests {
             ep: &ep,
         };
         let done = engine.episode_completed("aa1", "28").unwrap();
-        assert_eq!(done.finished.as_deref(), Some("Frieren"));
+        assert_eq!(done.finished, Some((154587, "Frieren".into())));
         let seen = server.finish();
         assert_eq!(seen[0].body, "status=completed&num_watched_episodes=28");
         assert_eq!(body(&seen[1])["variables"]["status"], "COMPLETED");

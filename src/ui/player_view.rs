@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedSender};
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, CursorStyle, Div, ElementId,
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, CursorStyle, Div, ElementId, Entity,
     FocusHandle, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    NavigationDirection, ObjectFit, Pixels, RenderImage, ScrollStrategy, SharedString, Task,
-    UniformListScrollHandle, WeakEntity, Window, actions, canvas, deferred, div, ease_in_out, img,
-    linear_color_stop, linear_gradient, prelude::*, px, relative, uniform_list,
+    NavigationDirection, ObjectFit, Pixels, RenderImage, ScrollStrategy, SharedString,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, canvas, deferred,
+    div, ease_in_out, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    uniform_list,
 };
 use image::RgbaImage;
 
@@ -27,16 +28,20 @@ use crate::diagnostics::LIBMPV_INSTALL_HINT;
 use crate::downloads::DownloadManager;
 use crate::images;
 use crate::keep_awake::KeepAwake;
+use crate::lists;
 use crate::model::{AniListMedia, DownloadRecord, Progress, Settings, ShowSummary, Stream};
 use crate::paths;
 use crate::playback;
 use crate::player::{MpvPlayer, PlaybackState, PlayerError};
 use crate::skip_times::{self, ActivePrompt, AniSkipEntry, Chapter, PromptTracker, SkipTimes};
+use crate::ui::accounts::{self, ActivePlayer};
 use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::hud::{
     self, HudButtonKind, divider, floating_pill, hud_button, skip_button, volume_icon,
 };
 use crate::ui::components::pick_dialog::pick_dialog;
+use crate::ui::components::stars::{StarEvent, StarPicker};
+use crate::ui::components::toast;
 use crate::ui::theme;
 use crate::ui::view_models::{episode_meta, mode_label};
 
@@ -133,6 +138,13 @@ struct UpNext {
     _timer: Task<()>,
 }
 
+/// The post-finish rating card shown in the bottom-right corner over the video.
+struct RatingPrompt {
+    anilist_id: i64,
+    stars: Entity<StarPicker>,
+    _sub: Subscription,
+}
+
 pub struct PlayerView {
     root: WeakEntity<Root>,
     req: PlayRequest,
@@ -169,6 +181,11 @@ pub struct PlayerView {
     saved_at: f64,
     eof_handled: bool,
     up_next: Option<UpNext>,
+    active_id: Option<i64>,
+    rating_prompt: Option<RatingPrompt>,
+    rating_hovered: bool,
+    rating_check_task: Option<Task<()>>,
+    _rate_sub: Option<Subscription>,
     image: Option<Arc<RenderImage>>,
     /// Drops the current video frame on the next render (e.g. when switching to
     /// a cached/prefetched episode that transitions straight back to `Playing`).
@@ -298,6 +315,11 @@ impl PlayerView {
             saved_at,
             eof_handled: false,
             up_next: None,
+            active_id: None,
+            rating_prompt: None,
+            rating_hovered: false,
+            rating_check_task: None,
+            _rate_sub: accounts::on_rate_now(cx, |view, id, cx| view.on_rate_now(id, cx)),
             image: None,
             clear_frame: false,
             media: None,
@@ -347,6 +369,7 @@ impl PlayerView {
             keep_awake: KeepAwake::default(),
             _wake_task: wake_task,
         };
+        view.set_active_player(cx);
         // Start mpv initialization, show metadata/artwork, and stream resolution
         // in parallel so none waits serially on another.
         view.create_player(cx);
@@ -354,6 +377,107 @@ impl PlayerView {
         view.load_media(cx);
         view.start_episode(cx);
         view
+    }
+
+    fn anilist_id(&self) -> Option<i64> {
+        self.req
+            .show
+            .anilist_id
+            .or(self.media.as_ref().map(|m| m.id))
+            .filter(|&id| id > 0)
+    }
+
+    fn set_active_player(&mut self, cx: &mut Context<Self>) {
+        let id = (!self.leaving).then(|| self.anilist_id()).flatten();
+        self.active_id = id;
+        cx.set_global(ActivePlayer(id));
+    }
+
+    fn clear_active_player(&mut self, cx: &mut App) {
+        if let Some(id) = self.active_id.take()
+            && cx.try_global::<ActivePlayer>().and_then(|p| p.0) == Some(id)
+        {
+            cx.set_global(ActivePlayer(None));
+        }
+    }
+
+    fn on_rate_now(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.leaving || self.anilist_id() != Some(id) {
+            return;
+        }
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        let checked =
+            cx.background_spawn(
+                async move { lists::accounts(&db).into_iter().any(|a| a.connected()) },
+            );
+        self.rating_check_task = Some(cx.spawn(async move |this, cx| {
+            if !checked.await {
+                return;
+            }
+            this.update(cx, |view, cx| {
+                if view.leaving || view.anilist_id() != Some(id) {
+                    return;
+                }
+                if view
+                    .rating_prompt
+                    .as_ref()
+                    .is_some_and(|p| p.anilist_id == id)
+                {
+                    return;
+                }
+                let stars = cx.new(|cx| StarPicker::new(None, cx));
+                let sub = cx.subscribe(&stars, |view, _, event: &StarEvent, cx| match *event {
+                    StarEvent::Picked(score) => view.rate_show(score, cx),
+                });
+                view.rating_prompt = Some(RatingPrompt {
+                    anilist_id: id,
+                    stars,
+                    _sub: sub,
+                });
+                view.rating_hovered = false;
+                view.sync_prompt(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn rate_show(&mut self, score: u8, cx: &mut Context<Self>) {
+        let Some(prompt) = self.rating_prompt.take() else {
+            return;
+        };
+        self.rating_hovered = false;
+        self.sync_prompt(cx);
+        cx.notify();
+        let id = prompt.anilist_id;
+        let sent = cx.background_spawn(async move { lists::rate(id, f32::from(score)) });
+        cx.spawn(async move |_, cx| {
+            let result = sent.await;
+            cx.update(|cx| match result {
+                Ok(()) => toast::info(cx, format!("Rated {score}/10")),
+                Err(err) => toast::error(cx, format!("Couldn't send your rating: {err:#}")),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn dismiss_rating(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.rating_prompt.take() else {
+            return;
+        };
+        self.rating_hovered = false;
+        self.sync_prompt(cx);
+        cx.notify();
+        let id = prompt.anilist_id;
+        cx.background_spawn(async move {
+            if let Err(err) = lists::dismiss_rating(id) {
+                eprintln!("ani-gui: dismissing rating prompt: {err:#}");
+            }
+        })
+        .detach();
     }
 
     fn create_player(&mut self, cx: &mut Context<Self>) {
@@ -430,6 +554,7 @@ impl PlayerView {
                 }
                 if let Some(media) = media {
                     view.media = Some(media);
+                    view.set_active_player(cx);
                     view.refresh_episode_meta(cx);
                     cx.notify();
                 }
@@ -1012,7 +1137,11 @@ impl PlayerView {
             return;
         }
         self.leaving = true;
+        self.clear_active_player(cx);
         self.up_next = None;
+        self.rating_prompt = None;
+        self.rating_hovered = false;
+        self.rating_check_task = None;
         self.pending_stream = None;
         self.resolve_task = None;
         self.resolves = ResolveScope::default();
@@ -1054,6 +1183,7 @@ impl PlayerView {
     /// tears the player down off the UI thread (mpv waits for its network
     /// threads).
     fn release(&mut self, cx: &mut App) {
+        self.clear_active_player(cx);
         self.keep_awake.set_active(false);
         self.cancel_prefetch();
         self.resolves = ResolveScope::default();
@@ -1249,7 +1379,7 @@ impl PlayerView {
             now,
             self.hud == OverlayVisibility::Visible,
             self.prompt_hovered,
-            self.episodes_open || self.up_next.is_some(),
+            self.episodes_open || self.up_next.is_some() || self.rating_prompt.is_some(),
         );
         match (self.prompt_vis, want) {
             (_, Some(kind)) => {
@@ -1518,6 +1648,11 @@ impl PlayerView {
                 self.up_next
                     .as_ref()
                     .map(|next| self.render_up_next(next, cx)),
+            )
+            .children(
+                self.rating_prompt
+                    .as_ref()
+                    .map(|prompt| self.render_rating_card(prompt, cx)),
             )
             .into_any_element()
     }
@@ -2141,6 +2276,52 @@ impl PlayerView {
             .into_any_element()
     }
 
+    fn render_rating_card(&self, prompt: &RatingPrompt, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("player-rating-card")
+            .absolute()
+            .right(px(28.))
+            .bottom(px(140.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .px(px(20.))
+            .py(px(16.))
+            .rounded(px(16.))
+            .bg(theme::night_alpha(0.94))
+            .border_1()
+            .border_color(theme::line())
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                view.rating_hovered = *hovered;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .max_w(px(320.))
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(format!("You finished {}", self.req.show.display_title())),
+                    )
+                    .child(
+                        button("player-rating-not-now", "Not now")
+                            .kind(ButtonKind::Ghost)
+                            .compact()
+                            .on_click(cx.listener(|view, _, _, cx| view.dismiss_rating(cx))),
+                    ),
+            )
+            .child(prompt.stars.clone())
+            .into_any_element()
+    }
+
     fn render_resolving(&self, pick: Option<&[String]>, cx: &mut Context<Self>) -> AnyElement {
         let status = if self.player.is_none() && self.pending_stream.is_some() {
             "Starting the player…"
@@ -2229,6 +2410,7 @@ impl Render for PlayerView {
         };
         let hide_cursor = self.hud != OverlayVisibility::Visible
             && !self.prompt_hovered
+            && !self.rating_hovered
             && matches!(self.phase, Phase::Playing);
         div()
             .id("player")
