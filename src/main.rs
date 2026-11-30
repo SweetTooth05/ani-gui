@@ -6,6 +6,7 @@
 mod allanime;
 mod anicli;
 mod anilist;
+mod anizip;
 mod app;
 mod catalog;
 mod db;

@@ -13,6 +13,7 @@
               "media": {
                 "id": 154587,
                 "idMal": 52991,
+                "status": "FINISHED",
                 "episodes": 28,
                 "title": {
                   "romaji": "Sousou no Frieren",
@@ -36,6 +37,7 @@
               "media": {
                 "id": 171018,
                 "idMal": 57334,
+                "status": "RELEASING",
                 "episodes": null,
                 "title": { "romaji": "Dandadan", "english": null },
                 "coverImage": {
@@ -52,6 +54,7 @@
               "media": {
                 "id": 154587,
                 "idMal": 52991,
+                "status": "FINISHED",
                 "episodes": 28,
                 "title": {
                   "romaji": "Sousou no Frieren",
@@ -68,6 +71,7 @@
               "media": {
                 "id": 21,
                 "idMal": null,
+                "status": "RELEASING",
                 "episodes": 1100,
                 "title": { "romaji": "ONE PIECE", "english": "ONE PIECE" },
                 "coverImage": {

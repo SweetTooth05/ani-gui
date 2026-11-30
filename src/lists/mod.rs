@@ -61,6 +61,8 @@ pub fn effective_client_id<'a>(custom: &'a str, builtin: Option<&'a str>) -> &'a
 
 /// How long after a sync the app-start sync skips an account.
 const STARTUP_SYNC_AFTER_SECS: i64 = 30 * 60;
+/// Seconds in one day, used for auto-drop inactivity thresholds and daily cadence.
+pub const SECS_PER_DAY: i64 = 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Service {
@@ -199,6 +201,74 @@ impl FromStr for ListStatus {
     }
 }
 
+/// The show's own airing state across MyAnimeList and AniList.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AiringStatus {
+    Airing,
+    Finished,
+    Upcoming,
+    Cancelled,
+    Hiatus,
+}
+
+impl AiringStatus {
+    pub const ALL: [AiringStatus; 5] = [
+        AiringStatus::Airing,
+        AiringStatus::Finished,
+        AiringStatus::Upcoming,
+        AiringStatus::Cancelled,
+        AiringStatus::Hiatus,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AiringStatus::Airing => "airing",
+            AiringStatus::Finished => "finished",
+            AiringStatus::Upcoming => "upcoming",
+            AiringStatus::Cancelled => "cancelled",
+            AiringStatus::Hiatus => "hiatus",
+        }
+    }
+
+    pub fn from_mal(s: &str) -> Option<AiringStatus> {
+        match s {
+            "currently_airing" => Some(AiringStatus::Airing),
+            "finished_airing" => Some(AiringStatus::Finished),
+            "not_yet_aired" => Some(AiringStatus::Upcoming),
+            _ => None,
+        }
+    }
+
+    pub fn from_anilist(s: &str) -> Option<AiringStatus> {
+        match s {
+            "RELEASING" => Some(AiringStatus::Airing),
+            "FINISHED" => Some(AiringStatus::Finished),
+            "NOT_YET_RELEASED" => Some(AiringStatus::Upcoming),
+            "CANCELLED" => Some(AiringStatus::Cancelled),
+            "HIATUS" => Some(AiringStatus::Hiatus),
+            _ => None,
+        }
+    }
+
+    /// Whether the show is no longer releasing episodes (safe for auto-drop).
+    /// Currently airing, hiatus and upcoming shows are skipped because waiting
+    /// for new episodes is not abandoning a show.
+    pub fn is_finished_for_auto_drop(self) -> bool {
+        matches!(self, AiringStatus::Finished | AiringStatus::Cancelled)
+    }
+}
+
+impl FromStr for AiringStatus {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        AiringStatus::ALL
+            .into_iter()
+            .find(|status| status.as_str() == s)
+            .ok_or_else(|| anyhow!("unknown airing status: {s:?}"))
+    }
+}
+
 /// One connected (or once connected) account. A row exists as soon as a
 /// client ID is saved.
 #[derive(Clone, Debug, PartialEq)]
@@ -246,8 +316,18 @@ pub struct RemoteEntry {
     pub episodes: Option<u32>,
     pub title: String,
     pub cover_url: String,
-    /// Unix seconds of the service's last change.
+    /// Unix seconds of the service's last change (0 when absent/unknown).
     pub updated_at: i64,
+    /// The show's airing status when reported by the service.
+    pub airing_status: Option<AiringStatus>,
+}
+
+/// A show that auto-drop marked as Dropped, with the services it was changed on
+/// so Undo can move those exact entries back to Watching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoDroppedShow {
+    pub anilist_id: i64,
+    pub services: Vec<Service>,
 }
 
 /// One anime across both services (see `merge`).
@@ -368,6 +448,135 @@ pub fn valid_score(score: f32) -> Option<f32> {
     (score.is_finite() && (1.0..=10.0).contains(&score)).then_some(score)
 }
 
+/// Whether an entry is due to be automatically marked as Dropped.
+///
+/// An entry is due when:
+/// - `threshold_days` is `Some(days)` with `days > 0`,
+/// - its status is [`ListStatus::Watching`] (never Planning, Paused, Completed or Dropped),
+/// - the show is known not to be currently airing (`Finished` or `Cancelled`; airing,
+///   hiatus, upcoming, and unknown airing statuses are skipped),
+/// - at least one activity timestamp is present (`> 0`), and the most recent of the
+///   remote entry's updated time and the app's local last-watched time is strictly older
+///   than `days` before `now`.
+pub fn is_due_for_auto_drop(
+    status: ListStatus,
+    airing_status: Option<AiringStatus>,
+    remote_updated_at: Option<i64>,
+    local_last_watched: Option<i64>,
+    threshold_days: Option<u32>,
+    now: i64,
+) -> bool {
+    let Some(days) = threshold_days.filter(|&d| d > 0) else {
+        return false;
+    };
+    if status != ListStatus::Watching {
+        return false;
+    }
+    if !airing_status.is_some_and(AiringStatus::is_finished_for_auto_drop) {
+        return false;
+    }
+    let remote = remote_updated_at.filter(|&t| t > 0);
+    let local = local_last_watched.filter(|&t| t > 0);
+    let last_activity = match (remote, local) {
+        (Some(r), Some(l)) => r.max(l),
+        (Some(r), None) => r,
+        (None, Some(l)) => l,
+        (None, None) => return false,
+    };
+    let threshold_secs = i64::from(days).saturating_mul(SECS_PER_DAY);
+    now > last_activity && now.saturating_sub(last_activity) > threshold_secs
+}
+
+/// Whether at least one day has passed since the last auto-drop check (or it
+/// has never run).
+pub fn auto_drop_run_due(last_run: Option<i64>, now: i64) -> bool {
+    last_run.is_none_or(|t| now < t || now - t >= SECS_PER_DAY)
+}
+
+/// Picks shows due for auto-drop across `connected` services, returning one
+/// [`AutoDroppedShow`] per unique AniList id with the exact services where its
+/// entry is currently Watching.
+///
+/// Cross-service safety:
+/// - If any connected service (or `fallback_airing`) reports the show is
+///   airing/hiatus/upcoming, the show is skipped on every service.
+/// - The show's remote activity is the most recent `updated_at` across all
+///   connected services, so recent activity on one service prevents dropping on
+///   the other.
+/// - If the show's most recently updated entry across connected services is not
+///   Watching (e.g. Completed or Paused on the other service), it is skipped.
+pub fn select_auto_drops(
+    entries: &[RemoteEntry],
+    connected: &[Service],
+    local_watched: &HashMap<i64, i64>,
+    fallback_airing: &HashMap<i64, AiringStatus>,
+    threshold_days: Option<u32>,
+    now: i64,
+) -> Vec<AutoDroppedShow> {
+    if threshold_days.is_none_or(|d| d == 0) || connected.is_empty() {
+        return Vec::new();
+    }
+    let connected_set: HashSet<Service> = connected.iter().copied().collect();
+    let mut by_id: HashMap<i64, Vec<&RemoteEntry>> = HashMap::new();
+    for entry in entries {
+        if connected_set.contains(&entry.service)
+            && let Some(id) = entry.anilist_id
+        {
+            by_id.entry(id).or_default().push(entry);
+        }
+    }
+    let mut out = Vec::new();
+    for (anilist_id, group) in by_id {
+        let Some(newest) = group
+            .iter()
+            .max_by_key(|e| (e.updated_at, e.progress, e.service == Service::AniList))
+        else {
+            continue;
+        };
+        if newest.status != ListStatus::Watching {
+            continue;
+        }
+        // If any source says the show is airing/hiatus/upcoming, never drop it.
+        if group.iter().any(|e| {
+            e.airing_status
+                .is_some_and(|a| !a.is_finished_for_auto_drop())
+        }) {
+            continue;
+        }
+        let airing_status = group
+            .iter()
+            .find_map(|e| e.airing_status)
+            .or_else(|| fallback_airing.get(&anilist_id).copied());
+        let remote_updated_at = group.iter().map(|e| e.updated_at).filter(|&t| t > 0).max();
+        let local = local_watched.get(&anilist_id).copied();
+        if !is_due_for_auto_drop(
+            ListStatus::Watching,
+            airing_status,
+            remote_updated_at,
+            local,
+            threshold_days,
+            now,
+        ) {
+            continue;
+        }
+        let mut services: Vec<Service> = group
+            .iter()
+            .filter(|e| e.status == ListStatus::Watching)
+            .map(|e| e.service)
+            .collect();
+        services.sort();
+        services.dedup();
+        if !services.is_empty() {
+            out.push(AutoDroppedShow {
+                anilist_id,
+                services,
+            });
+        }
+    }
+    out.sort_by_key(|s| s.anilist_id);
+    out
+}
+
 /// Every account, connected or not, in `Service::ALL` order.
 pub fn accounts(db: &Mutex<Db>) -> Vec<Account> {
     let rows = lock(db).list_accounts().unwrap_or_else(|err| {
@@ -422,6 +631,11 @@ pub enum Event {
     Finished { anilist_id: i64, title: String },
     /// A service rejected its token; the account is now disconnected.
     AuthLost(Service),
+    /// Auto-drop marked one or more inactive Watching shows as Dropped.
+    AutoDropped {
+        shows: Vec<AutoDroppedShow>,
+        threshold_days: u32,
+    },
 }
 
 struct Lists {
@@ -535,16 +749,71 @@ pub fn progress_saved(p: &Progress) {
     }
 }
 
+/// Whether auto-drop is enabled, at least one account is connected, and the
+/// daily cadence allows a run now.
+pub fn auto_drop_due_now(db: &Mutex<Db>) -> bool {
+    let connected = accounts(db).into_iter().any(|a| a.connected());
+    if !connected {
+        return false;
+    }
+    let db = lock(db);
+    let enabled = db
+        .load_settings()
+        .ok()
+        .and_then(|s| s.auto_drop_after_days)
+        .is_some_and(|d| d > 0);
+    if !enabled {
+        return false;
+    }
+    let last_run = db.auto_drop_last_run().ok().flatten();
+    auto_drop_run_due(last_run, db::now())
+}
+
+fn run_auto_drop_if_due(lists: &Lists) {
+    let threshold_days = lock(&lists.db)
+        .load_settings()
+        .ok()
+        .and_then(|s| s.auto_drop_after_days);
+    let outcome = {
+        let _busy = lists.busy();
+        lists.engine().run_auto_drop(threshold_days, db::now())
+    };
+    match outcome {
+        Ok(outcome) => {
+            for (service, result) in &outcome.pushed {
+                if let Err(err) = result {
+                    eprintln!("ani-gui: auto-dropping on {service}: {err:#}");
+                }
+                lists.report(*service, result);
+            }
+            if !outcome.dropped.is_empty() {
+                lists.emit(Event::AutoDropped {
+                    shows: outcome.dropped,
+                    threshold_days: outcome.threshold_days,
+                });
+            }
+        }
+        Err(err) => eprintln!("ani-gui: running auto-drop: {err:#}"),
+    }
+}
+
 /// Syncs every connected account in the background; without `force`, only
-/// those not synced in the last half hour (app start).
+/// those not synced in the last half hour (app start). Runs auto-drop once
+/// connected lists are up to date (at most once a day).
 pub fn sync_all_background(force: bool) {
     let Ok(lists) = lists() else {
         return;
     };
     let now = db::now();
-    let due: Vec<Service> = accounts(&lists.db)
+    let connected: Vec<Account> = accounts(&lists.db)
         .into_iter()
         .filter(|a| a.connected())
+        .collect();
+    if connected.is_empty() {
+        return;
+    }
+    let due: Vec<Service> = connected
+        .iter()
         .filter(|a| {
             force
                 || a.last_sync
@@ -552,16 +821,22 @@ pub fn sync_all_background(force: bool) {
         })
         .map(|a| a.service)
         .collect();
-    if due.is_empty() {
+    let run_drop = auto_drop_due_now(&lists.db);
+    if due.is_empty() && !run_drop {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("list-sync".into())
         .spawn(move || {
+            let mut all_synced = true;
             for service in due {
                 if let Err(err) = sync_now(service) {
+                    all_synced = false;
                     eprintln!("ani-gui: syncing {service}: {err:#}");
                 }
+            }
+            if all_synced {
+                run_auto_drop_if_due(lists);
             }
         });
     if let Err(err) = spawned {
@@ -691,6 +966,51 @@ pub fn rate(anilist_id: i64, score: f32) -> Result<()> {
     }
 }
 
+/// Sets a show's status on every connected service, keeping progress and score.
+/// Updates local cached state immediately and retries failed pushes on the next
+/// sync. Blocks.
+pub fn set_status(anilist_id: i64, status: ListStatus) -> Result<()> {
+    let lists = lists()?;
+    let results = {
+        let _busy = lists.busy();
+        lists.engine().set_status(anilist_id, status)
+    };
+    let mut first_err = None;
+    for (service, result) in results? {
+        lists.report(service, &result);
+        if let Err(err) = result {
+            first_err.get_or_insert(anyhow!("{service}: {err:#}"));
+        }
+    }
+    lists.emit(Event::Changed);
+    match first_err {
+        Some(err) => Err(err.context("saved here, will retry")),
+        None => Ok(()),
+    }
+}
+
+/// Moves auto-dropped shows back to Watching on the services where they were
+/// dropped. Blocks.
+pub fn undo_auto_drop(shows: &[AutoDroppedShow]) -> Result<()> {
+    let lists = lists()?;
+    let results = {
+        let _busy = lists.busy();
+        lists.engine().undo_auto_drop(shows)
+    };
+    let mut first_err = None;
+    for (service, result) in results? {
+        lists.report(service, &result);
+        if let Err(err) = result {
+            first_err.get_or_insert(anyhow!("{service}: {err:#}"));
+        }
+    }
+    lists.emit(Event::Changed);
+    match first_err {
+        Some(err) => Err(err.context("saved here, will retry")),
+        None => Ok(()),
+    }
+}
+
 /// "Not now" on the rating prompt.
 pub fn dismiss_rating(anilist_id: i64) -> Result<()> {
     let lists = lists()?;
@@ -724,6 +1044,7 @@ mod tests {
             title: format!("{} {anilist_id}", service.as_str()),
             cover_url: format!("https://img/{}/{anilist_id}.jpg", service.as_str()),
             updated_at,
+            airing_status: Some(AiringStatus::Finished),
         }
     }
 
@@ -880,5 +1201,319 @@ mod tests {
         assert_eq!(builtin_client_id(Service::AniList), None);
         let err = connect_anilist_loopback(Arc::new(AtomicBool::new(false))).unwrap_err();
         assert_eq!(err.to_string(), "This build has no AniList client ID");
+    }
+
+    #[test]
+    fn airing_status_roundtrip_and_mappings() {
+        for status in AiringStatus::ALL {
+            assert_eq!(status.as_str().parse::<AiringStatus>().ok(), Some(status));
+        }
+        assert!("unknown".parse::<AiringStatus>().is_err());
+
+        assert_eq!(
+            AiringStatus::from_mal("currently_airing"),
+            Some(AiringStatus::Airing)
+        );
+        assert_eq!(
+            AiringStatus::from_mal("finished_airing"),
+            Some(AiringStatus::Finished)
+        );
+        assert_eq!(
+            AiringStatus::from_mal("not_yet_aired"),
+            Some(AiringStatus::Upcoming)
+        );
+        assert_eq!(AiringStatus::from_mal("RELEASING"), None);
+
+        assert_eq!(
+            AiringStatus::from_anilist("RELEASING"),
+            Some(AiringStatus::Airing)
+        );
+        assert_eq!(
+            AiringStatus::from_anilist("FINISHED"),
+            Some(AiringStatus::Finished)
+        );
+        assert_eq!(
+            AiringStatus::from_anilist("NOT_YET_RELEASED"),
+            Some(AiringStatus::Upcoming)
+        );
+        assert_eq!(
+            AiringStatus::from_anilist("CANCELLED"),
+            Some(AiringStatus::Cancelled)
+        );
+        assert_eq!(
+            AiringStatus::from_anilist("HIATUS"),
+            Some(AiringStatus::Hiatus)
+        );
+        assert_eq!(AiringStatus::from_anilist("finished_airing"), None);
+    }
+
+    #[test]
+    fn due_for_auto_drop_respects_status_airing_thresholds_and_timestamps() {
+        let now = 1_800_000_000;
+        let stale = now - 61 * SECS_PER_DAY;
+        let exact = now - 60 * SECS_PER_DAY;
+        let recent = now - 10 * SECS_PER_DAY;
+
+        // Watching + finished + older than threshold -> due.
+        assert!(is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(stale),
+            None,
+            Some(60),
+            now,
+        ));
+        assert!(is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Cancelled),
+            Some(stale),
+            None,
+            Some(60),
+            now,
+        ));
+
+        // Never touch Planning, Paused, Completed, or Dropped.
+        for status in [
+            ListStatus::Planning,
+            ListStatus::Paused,
+            ListStatus::Completed,
+            ListStatus::Dropped,
+        ] {
+            assert!(
+                !is_due_for_auto_drop(
+                    status,
+                    Some(AiringStatus::Finished),
+                    Some(stale),
+                    None,
+                    Some(60),
+                    now,
+                ),
+                "{status:?} should never be auto-dropped"
+            );
+        }
+
+        // Skip currently airing, hiatus, upcoming, and unknown airing statuses.
+        for airing in [
+            Some(AiringStatus::Airing),
+            Some(AiringStatus::Hiatus),
+            Some(AiringStatus::Upcoming),
+            None,
+        ] {
+            assert!(
+                !is_due_for_auto_drop(
+                    ListStatus::Watching,
+                    airing,
+                    Some(stale),
+                    None,
+                    Some(60),
+                    now,
+                ),
+                "{airing:?} should not be auto-dropped"
+            );
+        }
+
+        // Thresholds: None (Off), 0, exact boundary, 30/60/90/180 days.
+        assert!(!is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(stale),
+            None,
+            None,
+            now,
+        ));
+        assert!(!is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(stale),
+            None,
+            Some(0),
+            now,
+        ));
+        assert!(!is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(exact),
+            None,
+            Some(60),
+            now,
+        ));
+        assert!(is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(exact - 1),
+            None,
+            Some(60),
+            now,
+        ));
+        assert!(!is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(stale),
+            None,
+            Some(90),
+            now,
+        ));
+        assert!(is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(now - 181 * SECS_PER_DAY),
+            None,
+            Some(180),
+            now,
+        ));
+
+        // Missing or zero/negative timestamps -> not due.
+        assert!(!is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            None,
+            None,
+            Some(60),
+            now,
+        ));
+        assert!(!is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(0),
+            Some(0),
+            Some(60),
+            now,
+        ));
+        // Future timestamp (clock skew) -> not due.
+        assert!(!is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(now + 100),
+            None,
+            Some(60),
+            now,
+        ));
+
+        // Most recent of remote and local activity wins.
+        // Stale remote + recent local -> NOT due.
+        assert!(!is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(stale),
+            Some(recent),
+            Some(60),
+            now,
+        ));
+        // Recent remote + stale local -> NOT due.
+        assert!(!is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(recent),
+            Some(stale),
+            Some(60),
+            now,
+        ));
+        // Both stale -> due.
+        assert!(is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            Some(stale),
+            Some(now - 90 * SECS_PER_DAY),
+            Some(60),
+            now,
+        ));
+        // Missing remote + stale local -> due (local activity is known).
+        assert!(is_due_for_auto_drop(
+            ListStatus::Watching,
+            Some(AiringStatus::Finished),
+            None,
+            Some(stale),
+            Some(60),
+            now,
+        ));
+    }
+
+    #[test]
+    fn auto_drop_daily_cadence() {
+        let now = 1_800_000_000;
+        assert!(auto_drop_run_due(None, now));
+        assert!(!auto_drop_run_due(Some(now - SECS_PER_DAY + 1), now));
+        assert!(auto_drop_run_due(Some(now - SECS_PER_DAY), now));
+        assert!(auto_drop_run_due(Some(now + 60), now));
+    }
+
+    #[test]
+    fn select_auto_drops_merges_activity_and_targets_per_service() {
+        let now = 1_800_000_000;
+        let stale = now - 70 * SECS_PER_DAY;
+        let recent = now - 5 * SECS_PER_DAY;
+
+        // Show 1: stale Watching on both MAL and AniList -> drop on both.
+        let s1_mal = entry(Service::Mal, 1, stale);
+        let s1_al = entry(Service::AniList, 1, stale);
+
+        // Show 2: stale Watching on MAL, recent Watching on AniList -> keep both.
+        let s2_mal = entry(Service::Mal, 2, stale);
+        let s2_al = entry(Service::AniList, 2, recent);
+
+        // Show 3: stale Watching on MAL, Completed on AniList -> keep both.
+        let s3_mal = entry(Service::Mal, 3, stale);
+        let s3_al = RemoteEntry {
+            status: ListStatus::Completed,
+            ..entry(Service::AniList, 3, recent)
+        };
+
+        // Show 4: stale Watching on AniList only -> drop only on AniList.
+        let s4_al = entry(Service::AniList, 4, stale);
+
+        // Show 5: stale Watching on MAL with unknown airing_status, fallback says Finished.
+        let s5_mal = RemoteEntry {
+            airing_status: None,
+            ..entry(Service::Mal, 5, stale)
+        };
+
+        // Show 6: stale Watching on MAL (Finished), AniList says Airing -> skip.
+        let s6_mal = entry(Service::Mal, 6, stale);
+        let s6_al = RemoteEntry {
+            airing_status: Some(AiringStatus::Airing),
+            ..entry(Service::AniList, 6, stale)
+        };
+
+        // Show 7: stale Watching on MAL, but locally watched recently -> skip.
+        let s7_mal = entry(Service::Mal, 7, stale);
+
+        // Unmapped MAL entry (anilist_id: None) -> skipped.
+        let unmapped = RemoteEntry {
+            anilist_id: None,
+            ..entry(Service::Mal, 8, stale)
+        };
+
+        let entries = vec![
+            s1_mal, s1_al, s2_mal, s2_al, s3_mal, s3_al, s4_al, s5_mal, s6_mal, s6_al, s7_mal,
+            unmapped,
+        ];
+        let local_watched = HashMap::from([(7, recent)]);
+        let fallback_airing = HashMap::from([(5, AiringStatus::Finished)]);
+
+        let selected = select_auto_drops(
+            &entries,
+            &[Service::Mal, Service::AniList],
+            &local_watched,
+            &fallback_airing,
+            Some(60),
+            now,
+        );
+        assert_eq!(
+            selected,
+            vec![
+                AutoDroppedShow {
+                    anilist_id: 1,
+                    services: vec![Service::Mal, Service::AniList],
+                },
+                AutoDroppedShow {
+                    anilist_id: 4,
+                    services: vec![Service::AniList],
+                },
+                AutoDroppedShow {
+                    anilist_id: 5,
+                    services: vec![Service::Mal],
+                },
+            ]
+        );
     }
 }

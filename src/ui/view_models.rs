@@ -6,6 +6,7 @@ use std::thread;
 use serde::{Deserialize, Serialize};
 
 use crate::anicli::normalize_title;
+use crate::anizip::{self, EpisodeInfo};
 use crate::db::{self, Db, lock};
 use crate::history::HistoryEntry;
 use crate::lists::{self, ListEntry};
@@ -657,9 +658,31 @@ fn watched_fraction(p: &Progress) -> f32 {
     }
 }
 
-/// AniList's (title, thumbnail) for episode `ep`, from its
-/// "Episode <n> - <title>" streaming entries; the title has the prefix removed.
+/// Episode (title, thumbnail) for `ep`: prefers ani.zip metadata attached to
+/// `media`, falling back to AniList's "Episode <n> - <title>" streaming entries
+/// (with the prefix removed).
 pub fn episode_meta<'a>(media: &'a AniListMedia, ep: &str) -> Option<(Option<&'a str>, &'a str)> {
+    let norm = anizip::normalize_episode_key(ep);
+    let az = norm
+        .as_deref()
+        .and_then(|key| media.anizip_episodes.get(key));
+    let al = anilist_episode_meta(media, ep, norm.as_deref());
+    let thumb = az
+        .and_then(|e| e.image.as_deref())
+        .filter(|s| !s.is_empty())
+        .or_else(|| al.map(|(_, thumb)| thumb))?;
+    let title = az
+        .and_then(|e| e.title.as_deref())
+        .filter(|s| !s.is_empty())
+        .or_else(|| al.and_then(|(title, _)| title));
+    Some((title, thumb))
+}
+
+fn anilist_episode_meta<'a>(
+    media: &'a AniListMedia,
+    ep: &str,
+    norm: Option<&str>,
+) -> Option<(Option<&'a str>, &'a str)> {
     let want: f64 = ep.parse().ok()?;
     media.episode_thumbs.iter().find_map(|(title, thumb)| {
         let rest = title.strip_prefix("Episode ")?;
@@ -667,7 +690,11 @@ pub fn episode_meta<'a>(media: &'a AniListMedia, ep: &str) -> Option<(Option<&'a
             Some((num, name)) => (num, Some(name.trim()).filter(|n| !n.is_empty())),
             None => (rest, None),
         };
-        (num.trim().parse::<f64>().ok()? == want).then_some((name, thumb.as_str()))
+        let matches = norm.zip(anizip::normalize_episode_key(num)).map_or_else(
+            || num.trim().parse::<f64>().ok() == Some(want),
+            |(a, b)| a == b,
+        );
+        matches.then_some((name, thumb.as_str()))
     })
 }
 
@@ -796,6 +823,8 @@ pub struct EpisodeRow {
     pub ep: String,
     pub title: Option<String>,
     pub thumb: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
     pub fraction: f32,
     pub completed: bool,
     /// Where playing this episode starts: its saved position unless finished.
@@ -812,6 +841,37 @@ pub struct ShowPageModel {
     pub episodes: Vec<EpisodeRow>,
 }
 
+/// Combines episode metadata by priority:
+/// - thumbnail: ani.zip image → media's cached ani.zip image → AniList streaming thumb
+/// - title: ani.zip English title → media's cached ani.zip title → AniList streaming title
+/// - overview & air date: ani.zip
+fn resolve_episode_fields(
+    az: Option<&EpisodeInfo>,
+    media_az: Option<&crate::model::EpisodeThumb>,
+    anilist: Option<(Option<&str>, &str)>,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let thumb = az
+        .and_then(|e| e.image.as_deref())
+        .or_else(|| media_az.and_then(|e| e.image.as_deref()))
+        .filter(|s| !s.is_empty())
+        .or_else(|| anilist.map(|(_, thumb)| thumb).filter(|s| !s.is_empty()))
+        .map(str::to_string);
+    let title = az
+        .and_then(|e| e.title.as_deref())
+        .or_else(|| media_az.and_then(|e| e.title.as_deref()))
+        .filter(|s| !s.is_empty())
+        .or_else(|| anilist.and_then(|(title, _)| title))
+        .map(str::to_string);
+    let overview = az.and_then(|e| e.overview.clone());
+    let air_date = az.and_then(|e| e.air_date.clone());
+    (title, thumb, overview, air_date)
+}
+
 impl ShowPageModel {
     /// `progress` is this show's progress in `mode`. `remote_progress` is
     /// how many episodes the user's MyAnimeList/AniList list says they
@@ -820,6 +880,7 @@ impl ShowPageModel {
     pub fn build(
         show: &ShowSummary,
         media: Option<&AniListMedia>,
+        anizip: Option<&HashMap<String, EpisodeInfo>>,
         episodes: Option<&[String]>,
         progress: &[Progress],
         remote_progress: Option<u32>,
@@ -870,7 +931,7 @@ impl ShowPageModel {
             .unwrap_or_default();
         let progress_by_ep: HashMap<&str, &Progress> =
             progress.iter().map(|p| (p.ep.as_str(), p)).collect();
-        let mut thumbs_by_ep: HashMap<u64, (Option<&str>, &str)> = HashMap::new();
+        let mut thumbs_by_ep: HashMap<String, (Option<&str>, &str)> = HashMap::new();
         if let Some(m) = media {
             for (title, thumb) in &m.episode_thumbs {
                 let Some(rest) = title.strip_prefix("Episode ") else {
@@ -880,12 +941,8 @@ impl ShowPageModel {
                     Some((num, name)) => (num, Some(name.trim()).filter(|n| !n.is_empty())),
                     None => (rest, None),
                 };
-                if let Ok(n) = num.trim().parse::<f64>()
-                    && !n.is_nan()
-                {
-                    thumbs_by_ep
-                        .entry((n + 0.0).to_bits())
-                        .or_insert((name, thumb.as_str()));
+                if let Some(key) = anizip::normalize_episode_key(num) {
+                    thumbs_by_ep.entry(key).or_insert((name, thumb.as_str()));
                 }
             }
         }
@@ -893,11 +950,14 @@ impl ShowPageModel {
             .iter()
             .map(|ep| {
                 let watched = progress_by_ep.get(ep.as_str()).copied();
-                let meta = ep
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|n| !n.is_nan())
-                    .and_then(|n| thumbs_by_ep.get(&(n + 0.0).to_bits()).copied());
+                let key = anizip::normalize_episode_key(ep);
+                let az = key.as_deref().and_then(|k| anizip.and_then(|m| m.get(k)));
+                let media_az = key
+                    .as_deref()
+                    .and_then(|k| media.and_then(|m| m.anizip_episodes.get(k)));
+                let anilist = key.as_deref().and_then(|k| thumbs_by_ep.get(k).copied());
+                let (title, thumb, overview, air_date) =
+                    resolve_episode_fields(az, media_az, anilist);
                 let on_list = remote_watched(ep);
                 let completed = watched.is_some_and(progress::is_completed) || on_list;
                 let fraction = if on_list {
@@ -907,8 +967,10 @@ impl ShowPageModel {
                 };
                 EpisodeRow {
                     ep: ep.clone(),
-                    title: meta.and_then(|(title, _)| title).map(str::to_string),
-                    thumb: meta.map(|(_, thumb)| thumb.to_string()),
+                    title,
+                    thumb,
+                    overview,
+                    air_date,
                     fraction,
                     completed,
                     start: watched.filter(|_| !completed).map_or(0.0, |p| p.position),
@@ -1117,7 +1179,7 @@ mod tests {
             progress("s1", "4", 1400.0, 1400.0, 10),
             progress("s1", "5", 560.0, 1400.0, 20),
         ];
-        let model = ShowPageModel::build(&s, None, Some(&eps(10)), &watched, None, Mode::Sub);
+        let model = ShowPageModel::build(&s, None, None, Some(&eps(10)), &watched, None, Mode::Sub);
         assert_eq!(model.play_label, "Resume E5");
         assert_eq!(model.play_target, Some(("5".into(), 560.0)));
         assert_eq!(model.episodes.len(), 10);
@@ -1137,7 +1199,8 @@ mod tests {
             )],
             ..Default::default()
         };
-        let model = ShowPageModel::build(&s, Some(&media), Some(&eps(3)), &[], None, Mode::Sub);
+        let model =
+            ShowPageModel::build(&s, Some(&media), None, Some(&eps(3)), &[], None, Mode::Sub);
         assert_eq!(model.play_label, "Play E1");
         assert_eq!(model.play_target, Some(("1".into(), 0.0)));
         assert_eq!(model.episodes[0].thumb, None);
@@ -1152,9 +1215,194 @@ mod tests {
     }
 
     #[test]
+    fn show_page_model_anizip_priority_and_fallback_merge() {
+        let s = show("s1", "Frieren", None);
+        let media = AniListMedia {
+            episode_thumbs: vec![
+                (
+                    "Episode 1 - AniList Ep 1".into(),
+                    "https://anilist.example/e1.jpg".into(),
+                ),
+                (
+                    "Episode 2 - AniList Ep 2".into(),
+                    "https://anilist.example/e2.jpg".into(),
+                ),
+                (
+                    "Episode 3 - AniList Ep 3".into(),
+                    "https://anilist.example/e3.jpg".into(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut az = HashMap::new();
+        // Ep 1: ani.zip has everything -> beats AniList for both image and title.
+        az.insert(
+            "1".to_string(),
+            EpisodeInfo {
+                image: Some("https://artworks.thetvdb.com/e1.jpg".into()),
+                title: Some("The Journey's End".into()),
+                overview: Some("The world celebrates.".into()),
+                air_date: Some("2023-09-29".into()),
+            },
+        );
+        // Ep 2: ani.zip has title + overview + air_date, no image -> falls back to AniList thumb.
+        az.insert(
+            "2".to_string(),
+            EpisodeInfo {
+                image: None,
+                title: Some("AniZip Ep 2".into()),
+                overview: Some("Frieren instructs Fern.".into()),
+                air_date: Some("2023-10-06".into()),
+            },
+        );
+        // Ep 3: ani.zip has image only, no English title -> falls back to AniList title.
+        az.insert(
+            "3".to_string(),
+            EpisodeInfo {
+                image: Some("https://artworks.thetvdb.com/e3.jpg".into()),
+                title: None,
+                overview: None,
+                air_date: None,
+            },
+        );
+        // Ep 5.5: decimal episode only in ani.zip.
+        az.insert(
+            "5.5".to_string(),
+            EpisodeInfo {
+                image: Some("https://artworks.thetvdb.com/e5_5.jpg".into()),
+                title: Some("Recap".into()),
+                overview: None,
+                air_date: Some("2023-11-03".into()),
+            },
+        );
+
+        let ep_list: Vec<String> = ["1.0", "2", "3", "4", "5.50"].map(String::from).into();
+        let model = ShowPageModel::build(
+            &s,
+            Some(&media),
+            Some(&az),
+            Some(&ep_list),
+            &[],
+            None,
+            Mode::Sub,
+        );
+
+        // Ep "1.0" normalizes to "1": ani.zip wins over AniList.
+        assert_eq!(
+            model.episodes[0].thumb.as_deref(),
+            Some("https://artworks.thetvdb.com/e1.jpg")
+        );
+        assert_eq!(
+            model.episodes[0].title.as_deref(),
+            Some("The Journey's End")
+        );
+        assert_eq!(
+            model.episodes[0].overview.as_deref(),
+            Some("The world celebrates.")
+        );
+        assert_eq!(model.episodes[0].air_date.as_deref(), Some("2023-09-29"));
+
+        // Ep 2: ani.zip title/overview/date + AniList fallback thumbnail.
+        assert_eq!(
+            model.episodes[1].thumb.as_deref(),
+            Some("https://anilist.example/e2.jpg")
+        );
+        assert_eq!(model.episodes[1].title.as_deref(), Some("AniZip Ep 2"));
+        assert_eq!(
+            model.episodes[1].overview.as_deref(),
+            Some("Frieren instructs Fern.")
+        );
+        assert_eq!(model.episodes[1].air_date.as_deref(), Some("2023-10-06"));
+
+        // Ep 3: ani.zip thumbnail + AniList fallback title.
+        assert_eq!(
+            model.episodes[2].thumb.as_deref(),
+            Some("https://artworks.thetvdb.com/e3.jpg")
+        );
+        assert_eq!(model.episodes[2].title.as_deref(), Some("AniList Ep 3"));
+
+        // Ep 4: neither source -> placeholder (None).
+        assert_eq!(model.episodes[3].thumb, None);
+        assert_eq!(model.episodes[3].title, None);
+        assert_eq!(model.episodes[3].overview, None);
+        assert_eq!(model.episodes[3].air_date, None);
+
+        // Ep "5.50" normalizes to "5.5".
+        assert_eq!(
+            model.episodes[4].thumb.as_deref(),
+            Some("https://artworks.thetvdb.com/e5_5.jpg")
+        );
+        assert_eq!(model.episodes[4].title.as_deref(), Some("Recap"));
+    }
+
+    #[test]
+    fn episode_meta_prefers_attached_anizip_over_anilist() {
+        use crate::model::EpisodeThumb;
+
+        let mut anizip_episodes = HashMap::new();
+        anizip_episodes.insert(
+            "1".to_string(),
+            EpisodeThumb {
+                title: Some("AniZip Title 1".into()),
+                image: Some("https://artworks.thetvdb.com/1.jpg".into()),
+            },
+        );
+        anizip_episodes.insert(
+            "2".to_string(),
+            EpisodeThumb {
+                title: Some("AniZip Title 2".into()),
+                image: None,
+            },
+        );
+        anizip_episodes.insert(
+            "3".to_string(),
+            EpisodeThumb {
+                title: Some("Title Without Any Thumb".into()),
+                image: None,
+            },
+        );
+        let media = AniListMedia {
+            episode_thumbs: vec![
+                (
+                    "Episode 1 - AniList Title 1".into(),
+                    "https://anilist.example/1.jpg".into(),
+                ),
+                (
+                    "Episode 2 - AniList Title 2".into(),
+                    "https://anilist.example/2.jpg".into(),
+                ),
+                (
+                    "Episode 4 - AniList Only".into(),
+                    "https://anilist.example/4.jpg".into(),
+                ),
+            ],
+            anizip_episodes,
+            ..Default::default()
+        };
+
+        // Ani.zip wins for both title and thumb (and normalizes "1.0" -> "1").
+        assert_eq!(
+            episode_meta(&media, "1.0"),
+            Some((Some("AniZip Title 1"), "https://artworks.thetvdb.com/1.jpg"))
+        );
+        // Ani.zip title pairs with AniList fallback thumb.
+        assert_eq!(
+            episode_meta(&media, "2"),
+            Some((Some("AniZip Title 2"), "https://anilist.example/2.jpg"))
+        );
+        // No thumb from either source -> None so callers still fall back to show banner.
+        assert_eq!(episode_meta(&media, "3"), None);
+        // AniList-only episode still works.
+        assert_eq!(
+            episode_meta(&media, "4"),
+            Some((Some("AniList Only"), "https://anilist.example/4.jpg"))
+        );
+    }
+
+    #[test]
     fn show_page_model_no_episodes_in_mode() {
         let s = show("s1", "Frieren", None);
-        let model = ShowPageModel::build(&s, None, Some(&[]), &[], None, Mode::Dub);
+        let model = ShowPageModel::build(&s, None, None, Some(&[]), &[], None, Mode::Dub);
         assert_eq!(model.play_label, "No dub episodes");
         assert_eq!(model.play_target, None);
         assert_eq!(model.other_mode, Some(Mode::Sub));
@@ -1164,7 +1412,7 @@ mod tests {
     #[test]
     fn show_page_model_episode_list_failed() {
         let s = show("s1", "Frieren", None);
-        let model = ShowPageModel::build(&s, None, None, &[], None, Mode::Sub);
+        let model = ShowPageModel::build(&s, None, None, None, &[], None, Mode::Sub);
         assert_eq!(model.play_label, "Couldn't load episodes");
         assert_eq!(model.play_target, None);
         assert_eq!(model.other_mode, None);
@@ -1179,7 +1427,7 @@ mod tests {
             progress("s1", "4", 1400.0, 1400.0, 10),
             progress("s1", "5", 560.0, 1400.0, 20),
         ];
-        let model = ShowPageModel::build(&s, None, Some(&eps(6)), &watched, None, Mode::Sub);
+        let model = ShowPageModel::build(&s, None, None, Some(&eps(6)), &watched, None, Mode::Sub);
         let starts: Vec<f64> = model.episodes.iter().map(|r| r.start).collect();
         assert_eq!(starts, [0.0, 100.0, 0.0, 0.0, 560.0, 0.0]);
     }
@@ -1189,7 +1437,7 @@ mod tests {
         let s = show("s1", "Frieren", None);
         let list: Vec<String> = ["1", "2", "2.5", "3", "4", "5"].map(String::from).into();
         // Watched up to 3 elsewhere, nothing played here.
-        let model = ShowPageModel::build(&s, None, Some(&list), &[], Some(3), Mode::Sub);
+        let model = ShowPageModel::build(&s, None, None, Some(&list), &[], Some(3), Mode::Sub);
         let done: Vec<bool> = model.episodes.iter().map(|r| r.completed).collect();
         assert_eq!(done, [true, true, true, true, false, false]);
         assert_eq!(model.episodes[0].fraction, 1.0);
@@ -1209,22 +1457,23 @@ mod tests {
         let s = show("s1", "Frieren", None);
         // Local resume point already watched on the list: start after it.
         let behind = [progress("s1", "2", 300.0, 1400.0, 5)];
-        let model = ShowPageModel::build(&s, None, Some(&eps(6)), &behind, Some(4), Mode::Sub);
+        let model =
+            ShowPageModel::build(&s, None, None, Some(&eps(6)), &behind, Some(4), Mode::Sub);
         assert_eq!(model.play_target, Some(("5".into(), 0.0)));
         assert!(model.episodes[1].completed);
         assert_eq!(model.episodes[1].start, 0.0);
         // Local progress ahead of the list wins.
         let ahead = [progress("s1", "5", 300.0, 1400.0, 5)];
-        let model = ShowPageModel::build(&s, None, Some(&eps(6)), &ahead, Some(2), Mode::Sub);
+        let model = ShowPageModel::build(&s, None, None, Some(&eps(6)), &ahead, Some(2), Mode::Sub);
         assert_eq!(model.play_target, Some(("5".into(), 300.0)));
         assert!((model.episodes[4].fraction - 300.0 / 1400.0).abs() < 1e-6);
         assert!(!model.episodes[4].completed);
         // All watched on the list: Play E1 again, everything marked.
-        let model = ShowPageModel::build(&s, None, Some(&eps(6)), &[], Some(6), Mode::Sub);
+        let model = ShowPageModel::build(&s, None, None, Some(&eps(6)), &[], Some(6), Mode::Sub);
         assert_eq!(model.play_target, Some(("1".into(), 0.0)));
         assert!(model.episodes.iter().all(|r| r.completed));
         // Zero is no progress at all.
-        let model = ShowPageModel::build(&s, None, Some(&eps(3)), &[], Some(0), Mode::Sub);
+        let model = ShowPageModel::build(&s, None, None, Some(&eps(3)), &[], Some(0), Mode::Sub);
         assert!(model.episodes.iter().all(|r| !r.completed));
     }
 
@@ -1236,13 +1485,13 @@ mod tests {
             progress("s1", "2", 1400.0, 1400.0, 6),
             progress("s1", "3", 300.0, 1400.0, 7),
         ];
-        let model = ShowPageModel::build(&s, None, Some(&eps(6)), &watched, None, Mode::Sub);
+        let model = ShowPageModel::build(&s, None, None, Some(&eps(6)), &watched, None, Mode::Sub);
         assert_eq!(
             default_download_range(&model.episodes),
             Some(("3".into(), "6".into()))
         );
         let all = [progress("s1", "1", 1400.0, 1400.0, 5)];
-        let model = ShowPageModel::build(&s, None, Some(&eps(1)), &all, None, Mode::Sub);
+        let model = ShowPageModel::build(&s, None, None, Some(&eps(1)), &all, None, Mode::Sub);
         assert_eq!(
             default_download_range(&model.episodes),
             Some(("1".into(), "1".into()))
@@ -1443,6 +1692,7 @@ mod tests {
                 title: title.into(),
                 cover_url: String::new(),
                 updated_at: 10,
+                airing_status: None,
             })
             .unwrap();
     }

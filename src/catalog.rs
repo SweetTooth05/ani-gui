@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use crate::db::{self, Db, lock};
 use crate::model::{Airing, AniListMedia, Mode, ShowSummary};
 use crate::recommend::{self, Recommendation, Seed};
-use crate::{allanime, anilist, lists};
+use crate::{allanime, anilist, anizip, lists};
 
 const TTL_SECS: i64 = 6 * 60 * 60;
 const EPISODES_TTL_SECS: i64 = 15 * 60;
@@ -55,14 +55,26 @@ pub fn schedule_week_cached(db: &Mutex<Db>) -> Option<Vec<Airing>> {
 }
 
 pub fn media(db: &Mutex<Db>, id: i64) -> Option<AniListMedia> {
-    cached(db, &format!("{ANILIST_KEY}:media:{id}"), || {
+    let mut m = cached(db, &format!("{ANILIST_KEY}:media:{id}"), || {
         anilist::media(id)
-    })
+    })?;
+    attach_cached_anizip(db, &mut m);
+    Some(m)
 }
 
 /// Previously cached AniList media entry, fresh or stale, without network I/O.
 pub fn media_cached(db: &Mutex<Db>, id: i64) -> Option<AniListMedia> {
-    cache_peek(db, &format!("{ANILIST_KEY}:media:{id}"))
+    let mut m: AniListMedia = cache_peek(db, &format!("{ANILIST_KEY}:media:{id}"))?;
+    attach_cached_anizip(db, &mut m);
+    Some(m)
+}
+
+fn attach_cached_anizip(db: &Mutex<Db>, media: &mut AniListMedia) {
+    if media.anizip_episodes.is_empty()
+        && let Some(eps) = anizip::peek(db, media.id)
+    {
+        media.anizip_episodes = anizip::to_thumbs(&eps);
+    }
 }
 
 /// Episode list for an AllAnime show, cached in SQLite with a short TTL and
