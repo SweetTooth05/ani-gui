@@ -8,11 +8,11 @@ use anyhow::{Context, Result};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, ToSql, params};
 
-use crate::lists::{Account, ListStatus, PendingPush, RemoteEntry, Service};
+use crate::lists::{Account, AiringStatus, ListStatus, PendingPush, RemoteEntry, Service};
 pub use crate::model::MangaProgress;
 use crate::model::{
-    DlStatus, DownloadRecord, Mode, Progress, SEEK_CHOICES, Settings, ShowRecord, ShowSummary,
-    UP_NEXT_CHOICES,
+    AUTO_DROP_CHOICES, DlStatus, DownloadRecord, Mode, Progress, SEEK_CHOICES, Settings,
+    ShowRecord, ShowSummary, UP_NEXT_CHOICES,
 };
 
 const SCHEMA_V1: &str = "
@@ -155,8 +155,12 @@ CREATE TABLE manga_progress (
 );
 ";
 
+const SCHEMA_V6: &str = "
+ALTER TABLE list_entries ADD COLUMN airing_status TEXT;
+";
+
 const ENTRY_COLUMNS: &str = "service, remote_id, anilist_id, mal_id, status, progress, score, \
-    episodes, title, cover_url, updated_at";
+    episodes, title, cover_url, updated_at, airing_status";
 
 pub struct Db {
     conn: Connection,
@@ -191,6 +195,7 @@ impl Db {
             (3, SCHEMA_V3),
             (4, SCHEMA_V4),
             (5, SCHEMA_V5),
+            (6, SCHEMA_V6),
         ];
         if migrations.iter().any(|&(target, _)| version < target) {
             let tx = conn.transaction()?;
@@ -913,6 +918,67 @@ impl Db {
         }))
     }
 
+    /// Last unix timestamp when auto-drop ran, if ever.
+    pub fn auto_drop_last_run(&self) -> Result<Option<i64>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'auto_drop_last_run'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|v| v.parse::<i64>().ok()))
+    }
+
+    pub fn set_auto_drop_last_run(&self, at: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('auto_drop_last_run', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [at.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Most recent local watch timestamp per AniList id, derived from the
+    /// `progress` table joined with `shows`.
+    pub fn local_last_watched_by_anilist_id(&self) -> Result<HashMap<i64, i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.anilist_id, MAX(p.updated_at)
+             FROM progress p
+             JOIN shows s ON s.id = p.show_id
+             WHERE s.anilist_id IS NOT NULL AND p.updated_at > 0
+             GROUP BY s.anilist_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, ts) = row?;
+            out.insert(id, ts);
+        }
+        Ok(out)
+    }
+
+    /// Airing status known from cached AniList metadata in `shows`, keyed by
+    /// AniList id (newest show row wins if multiple AllAnime entries map to one
+    /// AniList id).
+    pub fn show_airing_status_by_anilist_id(&self) -> Result<HashMap<i64, AiringStatus>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT anilist_id, status FROM shows
+             WHERE anilist_id IS NOT NULL AND status IS NOT NULL
+             ORDER BY updated_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, status) = row?;
+            if let Some(parsed) = AiringStatus::from_anilist(&status) {
+                out.entry(id).or_insert(parsed);
+            }
+        }
+        Ok(out)
+    }
+
     fn cache_put_at(&self, key: &str, json: &str, fetched_at: i64) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO api_cache (key, json, fetched_at) VALUES (?1, ?2, ?3)
@@ -990,13 +1056,14 @@ fn insert_list_entry(conn: &Connection, e: &RemoteEntry) -> Result<()> {
     conn.execute(
         &format!(
             "INSERT INTO list_entries ({ENTRY_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(service, remote_id) DO UPDATE SET
                  anilist_id = excluded.anilist_id, mal_id = excluded.mal_id,
                  status = excluded.status, progress = excluded.progress,
                  score = excluded.score, episodes = excluded.episodes,
                  title = excluded.title, cover_url = excluded.cover_url,
-                 updated_at = excluded.updated_at"
+                 updated_at = excluded.updated_at,
+                 airing_status = excluded.airing_status"
         ),
         params![
             e.service,
@@ -1010,6 +1077,7 @@ fn insert_list_entry(conn: &Connection, e: &RemoteEntry) -> Result<()> {
             e.title,
             e.cover_url,
             e.updated_at,
+            e.airing_status,
         ],
     )?;
     Ok(())
@@ -1028,6 +1096,7 @@ fn entry_from_row(r: &Row<'_>) -> rusqlite::Result<RemoteEntry> {
         title: r.get(8)?,
         cover_url: r.get(9)?,
         updated_at: r.get(10)?,
+        airing_status: r.get(11)?,
     })
 }
 
@@ -1086,6 +1155,18 @@ impl FromSql for ListStatus {
     }
 }
 
+impl ToSql for AiringStatus {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
+}
+
+impl FromSql for AiringStatus {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        parse_text(value)
+    }
+}
+
 /// Every setting as its stored (key, text). `apply_setting` reads them back.
 fn setting_entries(s: &Settings) -> Result<Vec<(&'static str, String)>> {
     let flag = |on: bool| on.to_string();
@@ -1093,6 +1174,10 @@ fn setting_entries(s: &Settings) -> Result<Vec<(&'static str, String)>> {
         .download_dir
         .to_str()
         .context("download directory is not valid UTF-8")?;
+    let auto_drop = match s.auto_drop_after_days {
+        Some(days) => days.to_string(),
+        None => "off".to_string(),
+    };
     Ok(vec![
         ("mode", s.mode.as_str().to_string()),
         ("quality", s.quality.clone()),
@@ -1124,6 +1209,7 @@ fn setting_entries(s: &Settings) -> Result<Vec<(&'static str, String)>> {
         ("manga_image_fit", s.manga_image_fit.as_str().to_string()),
         ("manga_strip_gap", flag(s.manga_strip_gap)),
         ("manga_latest_two_cols", flag(s.manga_latest_two_cols)),
+        ("auto_drop_after_days", auto_drop),
     ])
 }
 
@@ -1167,6 +1253,15 @@ fn apply_setting(s: &mut Settings, key: &str, value: String) {
         "manga_image_fit" => set(&mut s.manga_image_fit, &value),
         "manga_strip_gap" => set(&mut s.manga_strip_gap, &value),
         "manga_latest_two_cols" => set(&mut s.manga_latest_two_cols, &value),
+        "auto_drop_after_days" => {
+            if value == "off" {
+                s.auto_drop_after_days = None;
+            } else if let Ok(days) = value.parse::<u32>()
+                && AUTO_DROP_CHOICES.contains(&Some(days))
+            {
+                s.auto_drop_after_days = Some(days);
+            }
+        }
         _ => {}
     }
 }
@@ -1200,7 +1295,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         for table in [
             "shows",
             "progress",
@@ -1259,7 +1354,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(db.my_list().unwrap(), ["a"]);
         db.set_provider_title("a", "Frieren").unwrap();
         assert_eq!(
@@ -1289,7 +1384,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(db.my_list().unwrap(), ["a"]);
         assert_eq!(
             db.get_provider_title("a").unwrap().as_deref(),
@@ -1321,7 +1416,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(db.my_list().unwrap(), ["a"]);
     }
 
@@ -1364,6 +1459,7 @@ mod tests {
             title: "Frieren".into(),
             cover_url: "https://img/c.jpg".into(),
             updated_at: 100,
+            airing_status: Some(AiringStatus::Finished),
         }
     }
 
@@ -1853,6 +1949,7 @@ mod tests {
         assert_eq!(defaults.quality, "best");
         assert!(defaults.autoplay_next);
         assert!(defaults.auto_update);
+        assert_eq!(defaults.auto_drop_after_days, Some(60));
         assert_eq!(defaults.download_dir, crate::paths::default_download_dir());
 
         let custom = Settings {
@@ -1880,12 +1977,18 @@ mod tests {
             manga_image_fit: crate::model::ImageFit::Width,
             manga_strip_gap: false,
             manga_latest_two_cols: false,
+            auto_drop_after_days: Some(90),
         };
         db.save_settings(&custom).unwrap();
         assert_eq!(db.load_settings().unwrap(), custom);
 
         // Values that don't parse, or aren't offered, keep the old setting.
-        for (key, value) in [("theme", "neon"), ("seek_secs", "7"), ("keep_awake", "yes")] {
+        for (key, value) in [
+            ("theme", "neon"),
+            ("seek_secs", "7"),
+            ("keep_awake", "yes"),
+            ("auto_drop_after_days", "45"),
+        ] {
             db.conn
                 .execute(
                     "UPDATE settings SET value = ?2 WHERE key = ?1",
@@ -1897,6 +2000,7 @@ mod tests {
         assert_eq!(loaded.theme, crate::model::Theme::Night);
         assert_eq!(loaded.seek_secs, 10);
         assert!(loaded.keep_awake);
+        assert_eq!(loaded.auto_drop_after_days, Some(60));
     }
 
     #[test]
@@ -1917,9 +2021,123 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(db.my_list().unwrap(), ["a"]);
         assert_eq!(db.manga_progress("m1").unwrap(), None);
+    }
+
+    #[test]
+    fn migrate_v5_to_v6_keeps_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        conn.execute_batch(SCHEMA_V3).unwrap();
+        conn.execute_batch(SCHEMA_V4).unwrap();
+        conn.execute_batch(SCHEMA_V5).unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.execute(
+            "INSERT INTO list_entries
+             (service, remote_id, anilist_id, mal_id, status, progress, score, episodes, title, cover_url, updated_at)
+             VALUES ('anilist', 154587, 154587, 52991, 'watching', 5, 9.0, 28, 'Frieren', '', 1000)",
+            [],
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let version: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        let entry = db.list_entry(Service::AniList, 154587).unwrap().unwrap();
+        assert_eq!(entry.status, ListStatus::Watching);
+        assert_eq!(entry.progress, 5);
+        assert_eq!(entry.airing_status, None);
+    }
+
+    #[test]
+    fn auto_drop_settings_and_last_run_roundtrip() {
+        let db = db();
+        assert_eq!(db.load_settings().unwrap().auto_drop_after_days, Some(60));
+        assert_eq!(db.auto_drop_last_run().unwrap(), None);
+
+        db.save_settings(&Settings {
+            auto_drop_after_days: None,
+            ..Settings::default()
+        })
+        .unwrap();
+        assert_eq!(db.load_settings().unwrap().auto_drop_after_days, None);
+
+        db.set_auto_drop_last_run(1_700_000_000).unwrap();
+        assert_eq!(db.auto_drop_last_run().unwrap(), Some(1_700_000_000));
+
+        // Saving regular settings preserves auto_drop_last_run.
+        db.save_settings(&Settings {
+            auto_drop_after_days: Some(30),
+            ..Settings::default()
+        })
+        .unwrap();
+        assert_eq!(db.load_settings().unwrap().auto_drop_after_days, Some(30));
+        assert_eq!(db.auto_drop_last_run().unwrap(), Some(1_700_000_000));
+    }
+
+    #[test]
+    fn local_last_watched_and_show_airing_status_maps() {
+        let db = db();
+        db.upsert_show(&ShowRecord {
+            summary: ShowSummary {
+                id: "s1".into(),
+                title: "Frieren".into(),
+                anilist_id: Some(154587),
+                ..Default::default()
+            },
+            media: Some(AniListMedia {
+                id: 154587,
+                status: Some("FINISHED".into()),
+                ..Default::default()
+            }),
+            updated_at: 100,
+        })
+        .unwrap();
+        db.upsert_show(&ShowRecord {
+            summary: ShowSummary {
+                id: "s2".into(),
+                title: "Dandadan".into(),
+                anilist_id: Some(171018),
+                ..Default::default()
+            },
+            media: Some(AniListMedia {
+                id: 171018,
+                status: Some("RELEASING".into()),
+                ..Default::default()
+            }),
+            updated_at: 200,
+        })
+        .unwrap();
+        db.upsert_show(&ShowRecord {
+            summary: ShowSummary {
+                id: "s3".into(),
+                title: "Unmapped".into(),
+                anilist_id: None,
+                ..Default::default()
+            },
+            media: None,
+            updated_at: 300,
+        })
+        .unwrap();
+
+        db.save_progress(&progress("s1", "1", 120.0, 500)).unwrap();
+        db.save_progress(&progress("s1", "2", 300.0, 900)).unwrap();
+        db.save_progress(&progress("s3", "1", 60.0, 1200)).unwrap();
+
+        let watched = db.local_last_watched_by_anilist_id().unwrap();
+        assert_eq!(watched.get(&154587), Some(&900));
+        assert_eq!(watched.get(&171018), None);
+        assert_eq!(watched.len(), 1);
+
+        let airing = db.show_airing_status_by_anilist_id().unwrap();
+        assert_eq!(airing.get(&154587), Some(&AiringStatus::Finished));
+        assert_eq!(airing.get(&171018), Some(&AiringStatus::Airing));
+        assert_eq!(airing.len(), 2);
     }
 
     #[test]

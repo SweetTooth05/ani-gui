@@ -1692,6 +1692,7 @@ mod tests {
                 title: title.into(),
                 cover_url: String::new(),
                 updated_at: 10,
+                airing_status: None,
             })
             .unwrap();
     }

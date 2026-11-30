@@ -330,6 +330,19 @@ macro_rules! choice {
                 }
             }
         }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(deserializer)?;
+                s.parse().map_err(serde::de::Error::custom)
+            }
+        }
     };
 }
 
@@ -440,8 +453,15 @@ impl Default for ImageFit {
 pub const UP_NEXT_CHOICES: [u32; 4] = [3, 5, 10, 15];
 /// Seconds the player's skip buttons and arrow keys jump.
 pub const SEEK_CHOICES: [u32; 4] = [5, 10, 15, 30];
+/// Days of inactivity before a finished-airing Watching show is auto-dropped (`None` = Off).
+pub const AUTO_DROP_CHOICES: [Option<u32>; 5] = [None, Some(30), Some(60), Some(90), Some(180)];
 
-#[derive(Clone, Debug, PartialEq)]
+fn default_auto_drop_after_days() -> Option<u32> {
+    Some(60)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub mode: Mode,
     pub quality: String,
@@ -482,6 +502,9 @@ pub struct Settings {
     pub manga_strip_gap: bool,
     /// Show the Latest updates grid on the Manga page in 2 columns (default) or 1 column.
     pub manga_latest_two_cols: bool,
+    /// Days without watching before a non-airing Watching show is marked Dropped (`None` = Off).
+    #[serde(default = "default_auto_drop_after_days")]
+    pub auto_drop_after_days: Option<u32>,
 }
 
 impl Default for Settings {
@@ -511,6 +534,7 @@ impl Default for Settings {
             manga_image_fit: ImageFit::Height,
             manga_strip_gap: true,
             manga_latest_two_cols: true,
+            auto_drop_after_days: default_auto_drop_after_days(),
         }
     }
 }
@@ -660,5 +684,22 @@ mod tests {
         assert_eq!(show.display_title(), "Sousou no Frieren");
         show.english_title = Some("Frieren: Beyond Journey's End".into());
         assert_eq!(show.display_title(), "Frieren: Beyond Journey's End");
+    }
+
+    #[test]
+    fn settings_serde_defaults_and_roundtrip() {
+        let from_empty: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, Settings::default());
+        assert_eq!(from_empty.auto_drop_after_days, Some(60));
+
+        let disabled: Settings = serde_json::from_str(r#"{"auto_drop_after_days": null}"#).unwrap();
+        assert_eq!(disabled.auto_drop_after_days, None);
+
+        let custom: Settings = serde_json::from_str(r#"{"auto_drop_after_days": 90}"#).unwrap();
+        assert_eq!(custom.auto_drop_after_days, Some(90));
+
+        let json = serde_json::to_string(&custom).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, custom);
     }
 }

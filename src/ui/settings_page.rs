@@ -15,8 +15,8 @@ use gpui::{
 use crate::app::AppState;
 use crate::diagnostics::{self, Report};
 use crate::model::{
-    Accent, BrowsePreset, ClockFormat, ImageFit, Mode, ReaderMode, ReadingDirection, SEEK_CHOICES,
-    Settings, StartPage, Theme, TitleLanguage, UP_NEXT_CHOICES,
+    AUTO_DROP_CHOICES, Accent, BrowsePreset, ClockFormat, ImageFit, Mode, ReaderMode,
+    ReadingDirection, SEEK_CHOICES, Settings, StartPage, Theme, TitleLanguage, UP_NEXT_CHOICES,
 };
 use crate::ui::accounts::AccountsSection;
 use crate::ui::components::button::{ButtonKind, button, segmented};
@@ -814,10 +814,27 @@ impl SettingsPage {
             .into_any_element()
     }
 
-    /// MyAnimeList and AniList (`ui::accounts`).
-    fn render_accounts(&self) -> AnyElement {
+    /// MyAnimeList and AniList (`ui::accounts`), plus list automation.
+    fn render_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut auto_drop = segmented("settings-auto-drop");
+        for choice in AUTO_DROP_CHOICES {
+            let label = match choice {
+                None => "Off".to_string(),
+                Some(days) => format!("{days} days"),
+            };
+            auto_drop = auto_drop.option(
+                label,
+                self.settings.auto_drop_after_days == choice,
+                self.on(move |s| s.auto_drop_after_days = choice, cx),
+            );
+        }
         section("Accounts")
             .child(self.accounts.clone())
+            .child(setting_row(
+                "Auto-drop inactive shows",
+                "Mark Watching shows as Dropped after this long without watching. Skips airing shows.",
+                auto_drop.into_any_element(),
+            ))
             .into_any_element()
     }
 
@@ -895,7 +912,7 @@ impl Render for SettingsPage {
                     .child(self.render_manga(cx))
                     .child(self.render_downloads(cx))
                     .child(self.render_updates(cx))
-                    .child(self.render_accounts())
+                    .child(self.render_accounts(cx))
                     .child(self.render_diagnostics(cx))
                     .child(self.render_about()),
             )
