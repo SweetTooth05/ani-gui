@@ -5,54 +5,81 @@ ani-gui includes a built-in manga browser and reader powered by
 popular titles, search MangaDex, and pick up where you left off from the
 **Continue reading** row.
 
-## Reading modes
+## Reading styles and preferences
 
-You can switch between **Pages** and **Scroll** from the reader's top bar at
-any time; your choice is saved and you stay on the current page.
+Open **Settings** in the reader's top bar (or the **Manga** section in the main
+Settings page) to customise the reader. Changes apply immediately and are saved
+for future chapters:
 
-- **Pages (default):** shows one page at a time, fitted to the window on a dark
-  background. Stepping past the last page shows a brief next-chapter screen
-  before moving on; stepping before the first page opens the previous chapter's
-  last page. Nearby pages and the next chapter's page server are preloaded in
-  the background.
-- **Scroll (optional):** a vertical continuous strip fitted to the window width
-  (up to 900 px, centred). Pages load lazily ahead of the viewport and the next
-  chapter is prefetched near the end.
+- **Reading style:**
+  - **Single page (default):** shows one page at a time on a near-black
+    background. Stepping past the last page shows an end-of-chapter card with
+    **Next chapter** (or **"You're all caught up!"** with **Back to series** on
+    the latest chapter); stepping before the first page opens the previous
+    chapter's last page. Nearby pages and the next chapter's page server are
+    preloaded in the background.
+  - **Long strip:** a vertical continuous strip of pages centred on a
+    near-black background, with **Prev chapter** / **Next chapter** controls and
+    an end-of-chapter card at the bottom. Pages load lazily ahead of the
+    viewport and the next chapter is prefetched near the end.
+- **Reading direction:** **Left to right (default)** or **Right to left**. In
+  Single page mode, Right to left swaps the `←`/`→` keys and the left/right
+  click thirds so clicking the left third advances to the next page.
+- **Image fit:** **Fit height (default)** scales each page to fit the window
+  height; **Fit width** fills the viewport width (and allows vertical scrolling
+  of tall pages in Single page mode).
+- **Gap between images:** toggles vertical spacing between consecutive pages in
+  Long strip mode (on by default; turn off for seamless webtoons).
+- **Data saver:** requests MangaDex's smaller compressed page images and
+  reloads the current chapter in place without losing your page.
+
+## Top bar, pickers and chrome auto-hide
+
+The reader's top bar includes a back-to-series link showing the series title, a
+**Chapter picker** button showing the current chapter (`Ch. 12 — Title`) to jump
+to any readable chapter, **Prev** / **Next** chapter buttons, a **Page picker**
+dialog with a numbered page grid in Single page mode, and the **Settings**
+popover.
+
+While reading, the top bar hides automatically after ~3 seconds without pointer
+movement and reappears on pointer movement or any key press. In Single page
+mode, clicking the middle third of the page also toggles the top bar.
 
 ## Reader controls
 
-### Pages mode (default)
+### Single page mode (default)
 
 | Input | Action |
 |---|---|
-| Click right half / `→` / `Space` / `PageDown` / wheel down | Next page (or next chapter past the end) |
-| Click left half / `←` / `PageUp` / wheel up | Previous page (or previous chapter's last page) |
-| `Esc` | Save progress and leave the reader |
+| Click right third (left third in RTL) / `→` (`←` in RTL) / `Space` / `PageDown` / wheel down (Fit height) | Next page (or end-of-chapter card / next chapter) |
+| Click left third (right third in RTL) / `←` (`→` in RTL) / `PageUp` / wheel up (Fit height) | Previous page (or previous chapter's last page) |
+| Click middle third | Toggle the top bar |
+| `↓` / `↑` | Scroll vertically when **Fit width** is active |
+| `Home` / `End` | Jump to the first / last page of the chapter |
+| `Esc` | Close open picker/popover, then save progress and leave the reader |
 
-### Scroll mode
+### Long strip mode
 
 | Input | Action |
 |---|---|
 | `↓` / `Space` / `PageDown` | Scroll down (90% of viewport) |
 | `↑` / `PageUp` | Scroll up (90% of viewport) |
-| `→` / `←` | Next / previous readable chapter |
-| `Esc` | Save progress and leave the reader |
+| `Home` / `End` | Scroll to the top / bottom of the chapter |
+| `→` / `←` | Next / previous readable chapter (swapped in RTL) |
+| `Esc` | Close open picker/popover, then save progress and leave the reader |
 
-## Languages, data saver and publisher chapters
+## Languages and publisher chapters
 
 - **Languages:** pick a chapter translation language on any manga title page
   (`en`, `ja`, `es-la`, `pt-br`, `fr`, `de`, `it`, `ru`, `id`, `vi`, `zh`,
   `ko`). Your choice is remembered.
-- **Data saver:** toggle **Data saver** in the reader's top bar to use
-  MangaDex's smaller compressed page images. Switching reloads the current
-  chapter in place without losing your page.
 - **Publisher chapters:** chapters hosted externally by an official publisher
   are marked *Opens on the publisher's site* and open in your web browser
   (`https://` links only) instead of the reader. Prev/next chapter navigation
-  skips unreadable chapters automatically.
+  and the chapter picker skip unreadable chapters automatically.
 - **Progress:** your current chapter and page are saved locally in SQLite on
-  every page turn (Pages), shortly after scrolling stops (Scroll), and when
-  leaving the reader or quitting the app.
+  every page turn (Single page), shortly after scrolling stops (Long strip),
+  and when leaving the reader or quitting the app.
 
 ## MangaDex guidelines, limits and content rating
 

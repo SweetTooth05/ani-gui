@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sidebar page with a **Continue reading** row, title pages with chapter lists
   and translation language selection, and an in-window reader with **Pages**
   (default page flipper) and **Scroll** modes plus a **Data saver** toggle.
+- **Polished manga reader**: chapter and page-grid pickers, in-reader settings
+  popover (and **Manga** section in Settings) for Single page / Long strip,
+  LTR / RTL direction, Fit height / Fit width, strip image gap, and Data saver,
+  plus auto-hiding chrome, Home/End shortcuts, and end-of-chapter / caught-up
+  cards.
 
 ## [0.0.3] — 2026-11-28
 

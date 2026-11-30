@@ -378,8 +378,8 @@ choice!(
 choice!(
     /// How the manga reader displays pages: one page at a time or continuous scroll.
     ReaderMode {
-        Pages = "pages", "Pages";
-        Scroll = "scroll", "Scroll";
+        Pages = "pages", "Single page";
+        Scroll = "scroll", "Long strip";
     }
 );
 
@@ -387,6 +387,36 @@ choice!(
 impl Default for ReaderMode {
     fn default() -> Self {
         ReaderMode::Pages
+    }
+}
+
+choice!(
+    /// Page-turning direction in the manga reader.
+    ReadingDirection {
+        Ltr = "ltr", "Left to right";
+        Rtl = "rtl", "Right to left";
+    }
+);
+
+#[allow(clippy::derivable_impls)]
+impl Default for ReadingDirection {
+    fn default() -> Self {
+        ReadingDirection::Ltr
+    }
+}
+
+choice!(
+    /// How manga pages are scaled to fit the reader viewport.
+    ImageFit {
+        Height = "height", "Fit height";
+        Width = "width", "Fit width";
+    }
+);
+
+#[allow(clippy::derivable_impls)]
+impl Default for ImageFit {
+    fn default() -> Self {
+        ImageFit::Height
     }
 }
 
@@ -426,8 +456,14 @@ pub struct Settings {
     pub manga_language: String,
     /// Request compressed data-saver manga pages from MangaDex at-home.
     pub manga_data_saver: bool,
-    /// Manga reader layout: single-page flipper (default) or vertical scroll.
+    /// Manga reader layout: single-page flipper (default) or vertical long strip.
     pub manga_reader_mode: ReaderMode,
+    /// Manga reading direction: left-to-right (default) or right-to-left.
+    pub manga_reading_direction: ReadingDirection,
+    /// How manga pages fit the viewport: fit height (default) or fit width.
+    pub manga_image_fit: ImageFit,
+    /// Add vertical spacing between pages in Long strip mode (default on).
+    pub manga_strip_gap: bool,
 }
 
 impl Default for Settings {
@@ -453,6 +489,9 @@ impl Default for Settings {
             manga_language: "en".to_string(),
             manga_data_saver: false,
             manga_reader_mode: ReaderMode::Pages,
+            manga_reading_direction: ReadingDirection::Ltr,
+            manga_image_fit: ImageFit::Height,
+            manga_strip_gap: true,
         }
     }
 }
@@ -572,7 +611,19 @@ mod tests {
             assert_eq!(mode.as_str().parse::<ReaderMode>().ok(), Some(*mode));
             assert!(!mode.label().is_empty());
         }
+        assert_eq!(ReaderMode::Pages.as_str(), "pages");
+        assert_eq!(ReaderMode::Scroll.as_str(), "scroll");
         assert_eq!(ReaderMode::default(), ReaderMode::Pages);
+        for dir in ReadingDirection::ALL {
+            assert_eq!(dir.as_str().parse::<ReadingDirection>().ok(), Some(*dir));
+            assert!(!dir.label().is_empty());
+        }
+        assert_eq!(ReadingDirection::default(), ReadingDirection::Ltr);
+        for fit in ImageFit::ALL {
+            assert_eq!(fit.as_str().parse::<ImageFit>().ok(), Some(*fit));
+            assert!(!fit.label().is_empty());
+        }
+        assert_eq!(ImageFit::default(), ImageFit::Height);
         assert_eq!("my-list".parse::<StartPage>().ok(), Some(StartPage::MyList));
         assert!("Night".parse::<Theme>().is_err());
     }
