@@ -428,6 +428,8 @@ pub struct Settings {
     pub manga_data_saver: bool,
     /// Manga reader layout: single-page flipper (default) or vertical scroll.
     pub manga_reader_mode: ReaderMode,
+    /// Show the Latest updates grid on the Manga page in 2 columns (default) or 1 column.
+    pub manga_latest_two_cols: bool,
 }
 
 impl Default for Settings {
@@ -453,6 +455,7 @@ impl Default for Settings {
             manga_language: "en".to_string(),
             manga_data_saver: false,
             manga_reader_mode: ReaderMode::Pages,
+            manga_latest_two_cols: true,
         }
     }
 }
