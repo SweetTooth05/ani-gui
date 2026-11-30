@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ani.zip on show pages (with AniList fallback and 1-day caching), also feeding
   the player loading screen and Continue Watching backdrops.
 
+### Fixed
+- Player controls and cursor now reliably hide after idle playback (including
+  when the pointer rests over the top or bottom bar, leaves the window, toggles
+  fullscreen, or after unpausing, finishing a scrub/volume drag, closing the
+  episodes panel, or switching episodes) and reappear on pointer movement or
+  any key press.
+
 ## [0.0.3] — 2026-11-28
 
 ### Added
