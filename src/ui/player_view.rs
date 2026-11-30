@@ -11,17 +11,17 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedSender};
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, CursorStyle, Div, ElementId, Entity,
-    FocusHandle, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    NavigationDirection, ObjectFit, Pixels, RenderImage, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, canvas, deferred,
-    div, ease_in_out, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
-    uniform_list,
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div,
+    ElementId, Entity, FocusHandle, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, NavigationDirection, ObjectFit, Pixels, RenderImage,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    actions, canvas, deferred, div, ease_in_out, img, linear_color_stop, linear_gradient,
+    prelude::*, px, relative, uniform_list,
 };
 use image::RgbaImage;
 
 use crate::anicli::{ResolveOutcome, ResolveScope};
-use crate::app::{AppState, Back, PlayRequest, Root};
+use crate::app::{AppState, Back, PlayRequest, Root, ToggleFullscreen as AppToggleFullscreen};
 use crate::catalog;
 use crate::db::{self, Db};
 use crate::diagnostics::LIBMPV_INSTALL_HINT;
@@ -62,8 +62,11 @@ actions!(
 );
 
 const CONTEXT: &str = "Player";
-/// Idle delay after the last intentional pointer move before the HUD fades out.
-const HIDE_AFTER: Duration = Duration::from_millis(1750);
+/// Idle delay after the last intentional input before the HUD and cursor hide.
+const HIDE_AFTER: Duration = Duration::from_secs(2);
+/// Longer idle delay when the pointer rests over the top or bottom bar so
+/// resting over controls gives extra time without keeping the HUD up forever.
+const HOVER_HIDE_AFTER: Duration = Duration::from_secs(4);
 /// How long the view's size must hold before mpv renders at it.
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 const VOLUME_STEP: f64 = 5.0;
@@ -112,6 +115,89 @@ enum OverlayVisibility {
     Visible,
     FadingOut,
     Hidden,
+}
+
+/// Player flags governing whether the HUD may hide and how long it waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HudHideState {
+    playing: bool,
+    paused: bool,
+    scrubbing: bool,
+    volume_drag: bool,
+    menu_open: bool,
+    bar_hovered: bool,
+}
+
+impl HudHideState {
+    fn is_blocked(self) -> bool {
+        !self.playing || self.paused || self.scrubbing || self.volume_drag || self.menu_open
+    }
+
+    fn timeout(self) -> Duration {
+        if self.bar_hovered {
+            HOVER_HIDE_AFTER
+        } else {
+            HIDE_AFTER
+        }
+    }
+}
+
+/// Pure outcome of evaluating HUD auto-hide at a given instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudHideDecision {
+    /// Blocking condition active: keep the HUD visible indefinitely.
+    StayVisible,
+    /// Unblocked, with this remaining idle duration before hiding.
+    HideIn(Duration),
+    /// Idle timeout elapsed: fade out the HUD and hide the cursor now.
+    HideNow,
+}
+
+/// Pure HUD auto-hide decision from player flags, last activity instant, and `now`.
+fn hud_hide_decision(state: HudHideState, last_activity: Instant, now: Instant) -> HudHideDecision {
+    if state.is_blocked() {
+        return HudHideDecision::StayVisible;
+    }
+    let timeout = state.timeout();
+    let elapsed = now.saturating_duration_since(last_activity);
+    match timeout.checked_sub(elapsed) {
+        Some(remaining) if !remaining.is_zero() => HudHideDecision::HideIn(remaining),
+        _ => HudHideDecision::HideNow,
+    }
+}
+
+/// Tracks the last HUD activity instant and re-arms the idle countdown
+/// automatically whenever a blocking condition clears without requiring pointer
+/// movement.
+#[derive(Clone, Copy, Debug)]
+struct HudAutoHide {
+    last_activity: Instant,
+    blocked: bool,
+}
+
+impl HudAutoHide {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_activity: now,
+            blocked: true,
+        }
+    }
+
+    fn record_activity(&mut self, now: Instant) {
+        self.last_activity = now;
+    }
+
+    fn evaluate(&mut self, state: HudHideState, now: Instant) -> HudHideDecision {
+        if state.is_blocked() {
+            self.blocked = true;
+            return HudHideDecision::StayVisible;
+        }
+        if self.blocked {
+            self.blocked = false;
+            self.last_activity = now;
+        }
+        hud_hide_decision(state, self.last_activity, now)
+    }
 }
 
 /// Result of resolving an episode off the UI thread (including optional DB
@@ -229,8 +315,11 @@ pub struct PlayerView {
     episode_scroll: UniformListScrollHandle,
     /// Seek bar fraction under the pointer, for the time bubble.
     seek_hover: Option<f64>,
-    hide_at: Instant,
+    hud_auto_hide: HudAutoHide,
+    hide_timer_target: Option<Instant>,
     hide_task: Option<Task<()>>,
+    /// Last observed fullscreen state so external/WM toggles clear stale hover.
+    last_fullscreen: Option<bool>,
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Seek bar fraction while it is being dragged.
@@ -352,8 +441,10 @@ impl PlayerView {
             episodes_open: false,
             episode_scroll: UniformListScrollHandle::new(),
             seek_hover: None,
-            hide_at: Instant::now(),
+            hud_auto_hide: HudAutoHide::new(Instant::now()),
+            hide_timer_target: None,
             hide_task: None,
+            last_fullscreen: None,
             seek_bounds: Rc::default(),
             volume_bounds: Rc::default(),
             scrub: None,
@@ -823,12 +914,12 @@ impl PlayerView {
         if self.leaving {
             return;
         }
-        let Some(player) = self.player.as_ref() else {
+        if self.player.is_none() {
             // `MpvPlayer::new` is still running in parallel; hand off as soon
             // as it finishes.
             self.pending_stream = Some((stream, from_cache));
             return;
-        };
+        }
         self.started = false;
         self.clear_frame = true;
         self.eof_handled = false;
@@ -843,6 +934,10 @@ impl PlayerView {
         self.prompt_vis = OverlayVisibility::Hidden;
         self.prompt_shown = None;
         self.prompt_hovered = false;
+        self.clear_bar_hover();
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
         match player.load(&stream, self.req.start) {
             Ok(()) => {
                 self.phase = Phase::Playing;
@@ -868,10 +963,20 @@ impl PlayerView {
         self.prompt_fade_task = None;
         self.prompt_vis = OverlayVisibility::Hidden;
         self.prompt_shown = None;
+        self.clear_hover_flags();
+        self.scrub = None;
+        self.volume_drag = false;
+        self.episodes_open = false;
+        self.hide_task = None;
+        self.hide_timer_target = None;
+        self.hud_fade_task = None;
+        self.hud = OverlayVisibility::Visible;
         self.phase = Phase::Failed {
             heading: heading.into(),
             message: message.into(),
         };
+        self.hud_auto_hide
+            .evaluate(self.hud_hide_state(), Instant::now());
     }
 
     /// Runs on the UI thread after the player reported new frames or state.
@@ -896,6 +1001,7 @@ impl PlayerView {
                 );
                 player.stop();
                 self.resolve_episode(None, false, None, cx);
+                self.sync_hud(cx);
                 cx.notify();
                 return;
             }
@@ -907,7 +1013,8 @@ impl PlayerView {
         let prev = std::mem::replace(&mut self.state, player.state());
         let now = self.state;
         let chapters = player.chapters();
-        if !self.started && now.time_pos > 0.0 {
+        let just_started = !self.started && now.time_pos > 0.0;
+        if just_started {
             self.started = true;
             self.saved_at = now.time_pos;
         }
@@ -936,6 +1043,8 @@ impl PlayerView {
         }
         if now.paused != prev.paused {
             self.poke(cx);
+        } else if just_started {
+            self.sync_hud(cx);
         }
         self.sync_prompt(cx);
         // Near the end of the episode, silently pre-resolve the next one so
@@ -1116,6 +1225,9 @@ impl PlayerView {
         self.started = false;
         self.clear_frame = true;
         self.scrub = None;
+        self.volume_drag = false;
+        self.episodes_open = false;
+        self.clear_bar_hover();
         self.chapters.clear();
         self.prompt_tracker.reset();
         self.prompt_hide_task = None;
@@ -1129,6 +1241,7 @@ impl PlayerView {
         self.req.local_file = None;
         self.refresh_episode_meta(cx);
         self.resolve_episode(None, true, adopt_prefetch, cx);
+        self.sync_hud(cx);
     }
 
     /// Pauses, saves progress, then returns to the previous page.
@@ -1137,6 +1250,7 @@ impl PlayerView {
             return;
         }
         self.leaving = true;
+        self.sync_hud(cx);
         self.clear_active_player(cx);
         self.up_next = None;
         self.rating_prompt = None;
@@ -1263,9 +1377,22 @@ impl PlayerView {
             self.poke(cx);
             cx.notify();
         } else if window.is_fullscreen() {
-            window.toggle_fullscreen();
+            self.toggle_fullscreen(window, cx);
         } else {
             self.leave(cx);
+        }
+    }
+
+    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.toggle_fullscreen();
+        self.last_fullscreen = Some(window.is_fullscreen());
+        self.clear_bar_hover();
+        self.poke(cx);
+    }
+
+    fn key_pressed(&mut self, cx: &mut Context<Self>) {
+        if !self.leaving && matches!(self.phase, Phase::Playing) {
+            self.poke(cx);
         }
     }
 
@@ -1276,9 +1403,54 @@ impl PlayerView {
         self.leave(cx);
     }
 
+    fn clear_bar_hover(&mut self) {
+        self.top_hovered = false;
+        self.bottom_hovered = false;
+        self.seek_hover = None;
+    }
+
+    fn clear_hover_flags(&mut self) -> bool {
+        let had = self.top_hovered
+            || self.bottom_hovered
+            || self.prompt_hovered
+            || self.rating_hovered
+            || self.seek_hover.is_some();
+        self.top_hovered = false;
+        self.bottom_hovered = false;
+        self.prompt_hovered = false;
+        self.rating_hovered = false;
+        self.seek_hover = None;
+        had
+    }
+
+    fn mouse_exited(&mut self, cx: &mut Context<Self>) {
+        let had_hover = self.clear_hover_flags();
+        self.last_pointer = None;
+        if had_hover {
+            self.sync_prompt(cx);
+            self.sync_hud(cx);
+            cx.notify();
+        }
+    }
+
+    fn hud_hide_state(&self) -> HudHideState {
+        HudHideState {
+            playing: !self.leaving && matches!(self.phase, Phase::Playing),
+            paused: self.state.paused,
+            scrubbing: self.scrub.is_some(),
+            volume_drag: self.volume_drag,
+            menu_open: self.episodes_open,
+            bar_hovered: self.top_hovered || self.bottom_hovered,
+        }
+    }
+
     /// Shows the controls and restarts their idle timer.
     fn poke(&mut self, cx: &mut Context<Self>) {
-        self.hide_at = Instant::now() + HIDE_AFTER;
+        if self.leaving {
+            return;
+        }
+        let now = Instant::now();
+        self.hud_auto_hide.record_activity(now);
         self.hud_fade_task = None;
         if self.hud != OverlayVisibility::Visible {
             self.hud = OverlayVisibility::Visible;
@@ -1286,26 +1458,82 @@ impl PlayerView {
             self.sync_prompt(cx);
             cx.notify();
         }
-        if self.hide_task.is_some() {
+        self.sync_hud_at(now, cx);
+    }
+
+    /// Reconciles HUD visibility and the auto-hide timer with the current
+    /// playback, drag, menu, and hover flags.
+    fn sync_hud(&mut self, cx: &mut Context<Self>) {
+        self.sync_hud_at(Instant::now(), cx);
+    }
+
+    fn sync_hud_at(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if self.leaving {
+            self.hide_task = None;
+            self.hide_timer_target = None;
+            self.hud_fade_task = None;
             return;
         }
+        match self.hud_auto_hide.evaluate(self.hud_hide_state(), now) {
+            HudHideDecision::StayVisible => {
+                self.hide_task = None;
+                self.hide_timer_target = None;
+                self.hud_fade_task = None;
+                if self.hud != OverlayVisibility::Visible {
+                    self.hud = OverlayVisibility::Visible;
+                    self.hud_gen += 1;
+                    self.sync_prompt(cx);
+                    cx.notify();
+                }
+            }
+            HudHideDecision::HideNow => {
+                self.hide_task = None;
+                self.hide_timer_target = None;
+                if self.hud == OverlayVisibility::Visible {
+                    self.start_hud_fade_out(cx);
+                }
+            }
+            HudHideDecision::HideIn(wait) => {
+                if self.hud != OverlayVisibility::Visible {
+                    self.hide_task = None;
+                    self.hide_timer_target = None;
+                    return;
+                }
+                let target = now + wait;
+                let keep_existing =
+                    self.hide_task.is_some() && self.hide_timer_target.is_some_and(|t| t <= target);
+                if !keep_existing {
+                    self.schedule_hud_hide(target, cx);
+                }
+            }
+        }
+    }
+
+    fn schedule_hud_hide(&mut self, target: Instant, cx: &mut Context<Self>) {
+        self.hide_timer_target = Some(target);
         self.hide_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                let Ok(wait) = this.read_with(cx, |view, _| {
-                    view.hide_at.saturating_duration_since(Instant::now())
+                let Ok(decision) = this.update(cx, |view, _| {
+                    let now = Instant::now();
+                    let decision = view.hud_auto_hide.evaluate(view.hud_hide_state(), now);
+                    if let HudHideDecision::HideIn(wait) = decision {
+                        view.hide_timer_target = Some(now + wait);
+                    }
+                    decision
                 }) else {
                     return;
                 };
-                if wait.is_zero() {
-                    break;
+                match decision {
+                    HudHideDecision::HideIn(wait) if !wait.is_zero() => {
+                        cx.background_executor().timer(wait).await;
+                    }
+                    _ => break,
                 }
-                cx.background_executor().timer(wait).await;
             }
             this.update(cx, |view, cx| {
                 view.hide_task = None;
-                if view.may_hide_controls() {
-                    view.start_hud_fade_out(cx);
-                }
+                view.hide_timer_target = None;
+                view.sync_hud(cx);
             })
             .ok();
         }));
@@ -1325,22 +1553,13 @@ impl PlayerView {
                 view.hud_fade_task = None;
                 if view.hud == OverlayVisibility::FadingOut {
                     view.hud = OverlayVisibility::Hidden;
+                    view.clear_bar_hover();
                     cx.notify();
                 }
             })
             .ok();
         }));
         cx.notify();
-    }
-
-    fn may_hide_controls(&self) -> bool {
-        matches!(self.phase, Phase::Playing)
-            && !self.state.paused
-            && self.scrub.is_none()
-            && !self.volume_drag
-            && !self.bottom_hovered
-            && !self.top_hovered
-            && !self.episodes_open
     }
 
     /// Reconciles the floating "Skip intro" / "Next episode" button with the
@@ -1461,6 +1680,7 @@ impl PlayerView {
                 cx.notify();
             } else {
                 self.commit_scrub(cx);
+                self.sync_hud(cx);
             }
         }
         if self.volume_drag {
@@ -1469,7 +1689,7 @@ impl PlayerView {
                 self.set_volume(f * MAX_VOLUME, cx);
             } else {
                 self.volume_drag = false;
-                self.poke(cx);
+                self.sync_hud(cx);
             }
         }
     }
@@ -1479,7 +1699,7 @@ impl PlayerView {
         self.volume_drag = false;
         self.commit_scrub(cx);
         if was_dragging {
-            self.poke(cx);
+            self.sync_hud(cx);
         }
     }
 
@@ -1863,8 +2083,10 @@ impl PlayerView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
                         view.top_hovered = *hovered;
-                        if !*hovered {
+                        if !*hovered && view.hud == OverlayVisibility::Visible {
                             view.poke(cx);
+                        } else {
+                            view.sync_hud(cx);
                         }
                     }))
                     .child(back_button(cx)),
@@ -2077,10 +2299,7 @@ impl PlayerView {
                         "Full screen (F)"
                     },
                 )
-                .on_click(cx.listener(|view, _, window, cx| {
-                    window.toggle_fullscreen();
-                    view.poke(cx);
-                })),
+                .on_click(cx.listener(|view, _, window, cx| view.toggle_fullscreen(window, cx))),
             );
 
         div()
@@ -2107,8 +2326,10 @@ impl PlayerView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
                         view.bottom_hovered = *hovered;
-                        if !*hovered {
+                        if !*hovered && view.hud == OverlayVisibility::Visible {
                             view.poke(cx);
+                        } else {
+                            view.sync_hud(cx);
                         }
                     }))
                     .child(seek)
@@ -2401,6 +2622,28 @@ impl Render for PlayerView {
             window.focus(&self.focus);
             self.focused = true;
         }
+        let fullscreen = window.is_fullscreen();
+        let fullscreen_changed = self.last_fullscreen.is_some_and(|prev| prev != fullscreen);
+        self.last_fullscreen = Some(fullscreen);
+        let mut hover_cleared = false;
+        if fullscreen_changed {
+            self.clear_bar_hover();
+            hover_cleared = true;
+        }
+        if !window.is_window_hovered() && self.clear_hover_flags() {
+            hover_cleared = true;
+        }
+        if hover_cleared {
+            let view = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                view.update(cx, |view, cx| {
+                    view.sync_prompt(cx);
+                    view.sync_hud(cx);
+                    cx.notify();
+                })
+                .ok();
+            });
+        }
         self.sync_frame(window);
         self.sync_keep_awake();
         let body = match &self.phase {
@@ -2418,8 +2661,10 @@ impl Render for PlayerView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|view, _: &TogglePause, _, cx| view.toggle_pause(cx)))
             .on_action(cx.listener(|view, _: &ToggleFullscreen, window, cx| {
-                window.toggle_fullscreen();
-                view.poke(cx);
+                view.toggle_fullscreen(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &AppToggleFullscreen, window, cx| {
+                view.toggle_fullscreen(window, cx);
             }))
             .on_action(cx.listener(|view, _: &Escape, window, cx| view.escape(window, cx)))
             .on_action(cx.listener(|view, _: &Back, window, cx| view.go_back(window, cx)))
@@ -2441,8 +2686,13 @@ impl Render for PlayerView {
             .on_action(cx.listener(|view, _: &NextEpisode, _, cx| view.play_next(cx)))
             .on_action(cx.listener(|view, _: &PreviousEpisode, _, cx| view.play_previous(cx)))
             .on_action(cx.listener(|view, _: &ToggleMute, _, cx| view.toggle_mute(cx)))
+            .on_key_down(cx.listener(|view, _, _, cx| view.key_pressed(cx)))
             .on_mouse_move(cx.listener(|view, e: &MouseMoveEvent, _, cx| view.mouse_moved(e, cx)))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| view.mouse_released(cx)),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| view.mouse_released(cx)),
             )
@@ -2453,6 +2703,7 @@ impl Render for PlayerView {
             .text_color(theme::text())
             .when(hide_cursor, |d| d.cursor(CursorStyle::None))
             .child(body)
+            .child(watch_window_exit(cx.entity().downgrade()))
     }
 }
 
@@ -2570,6 +2821,24 @@ fn record_bounds(cell: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
     canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {})
         .absolute()
         .inset_0()
+}
+
+/// Clears stale element hover flags when the pointer leaves the window
+/// (`div().on_hover` only listens to `MouseMoveEvent`, not `MouseExitEvent`).
+fn watch_window_exit(view: WeakEntity<PlayerView>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let view = view.clone();
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    view.update(cx, |view, cx| view.mouse_exited(cx)).ok();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// The glass arrow that leaves the player.
@@ -2731,5 +3000,196 @@ mod tests {
         assert!(!pointer_moved_enough(Some((100.0, 100.0)), (103.0, 102.0)));
         assert!(pointer_moved_enough(Some((100.0, 100.0)), (104.0, 100.0)));
         assert!(pointer_moved_enough(Some((100.0, 100.0)), (103.0, 103.0)));
+    }
+
+    fn playing_state() -> HudHideState {
+        HudHideState {
+            playing: true,
+            paused: false,
+            scrubbing: false,
+            volume_drag: false,
+            menu_open: false,
+            bar_hovered: false,
+        }
+    }
+
+    #[test]
+    fn hud_hides_after_playback_start_without_pointer_movement() {
+        let t0 = Instant::now();
+        let mut tracker = HudAutoHide::new(t0);
+
+        // Resolving/loading stays visible indefinitely.
+        let resolving = HudHideState {
+            playing: false,
+            ..playing_state()
+        };
+        assert_eq!(
+            tracker.evaluate(resolving, t0 + Duration::from_secs(10)),
+            HudHideDecision::StayVisible
+        );
+
+        // Transitioning to Playing arms the idle timer from the start instant
+        // without any pointer movement.
+        let started_at = t0 + Duration::from_secs(10);
+        assert_eq!(
+            tracker.evaluate(playing_state(), started_at),
+            HudHideDecision::HideIn(HIDE_AFTER)
+        );
+        assert_eq!(
+            tracker.evaluate(playing_state(), started_at + Duration::from_secs(1)),
+            HudHideDecision::HideIn(HIDE_AFTER - Duration::from_secs(1))
+        );
+        assert_eq!(
+            tracker.evaluate(playing_state(), started_at + HIDE_AFTER),
+            HudHideDecision::HideNow
+        );
+    }
+
+    #[test]
+    fn hud_rearms_after_unpause_without_pointer_movement() {
+        let t0 = Instant::now();
+        let mut tracker = HudAutoHide::new(t0);
+
+        // Start playing and let it hide.
+        assert_eq!(
+            tracker.evaluate(playing_state(), t0),
+            HudHideDecision::HideIn(HIDE_AFTER)
+        );
+        assert_eq!(
+            tracker.evaluate(playing_state(), t0 + HIDE_AFTER),
+            HudHideDecision::HideNow
+        );
+
+        // Pause for a long time: stays visible.
+        let paused = HudHideState {
+            paused: true,
+            ..playing_state()
+        };
+        assert_eq!(
+            tracker.evaluate(paused, t0 + Duration::from_secs(5)),
+            HudHideDecision::StayVisible
+        );
+        assert_eq!(
+            tracker.evaluate(paused, t0 + Duration::from_secs(60)),
+            HudHideDecision::StayVisible
+        );
+
+        // Unpause without moving the mouse: re-arms a full idle delay and hides.
+        let unpaused_at = t0 + Duration::from_secs(65);
+        assert_eq!(
+            tracker.evaluate(playing_state(), unpaused_at),
+            HudHideDecision::HideIn(HIDE_AFTER)
+        );
+        assert_eq!(
+            tracker.evaluate(playing_state(), unpaused_at + HIDE_AFTER),
+            HudHideDecision::HideNow
+        );
+    }
+
+    #[test]
+    fn hud_hides_while_resting_over_bar_after_longer_timeout() {
+        let t0 = Instant::now();
+        let hovered = HudHideState {
+            bar_hovered: true,
+            ..playing_state()
+        };
+
+        assert_eq!(
+            hud_hide_decision(hovered, t0, t0),
+            HudHideDecision::HideIn(HOVER_HIDE_AFTER)
+        );
+        // Still visible past the normal timeout while resting over the bar.
+        assert_eq!(
+            hud_hide_decision(hovered, t0, t0 + HIDE_AFTER),
+            HudHideDecision::HideIn(HOVER_HIDE_AFTER - HIDE_AFTER)
+        );
+        // Eventually hides after the longer hover timeout.
+        assert_eq!(
+            hud_hide_decision(hovered, t0, t0 + HOVER_HIDE_AFTER),
+            HudHideDecision::HideNow
+        );
+    }
+
+    #[test]
+    fn hud_stays_visible_while_paused_dragging_or_menu_open_and_rearms_when_cleared() {
+        let t0 = Instant::now();
+        let blockers = [
+            HudHideState {
+                paused: true,
+                ..playing_state()
+            },
+            HudHideState {
+                scrubbing: true,
+                ..playing_state()
+            },
+            HudHideState {
+                volume_drag: true,
+                ..playing_state()
+            },
+            HudHideState {
+                menu_open: true,
+                ..playing_state()
+            },
+        ];
+
+        for blocked_state in blockers {
+            let mut tracker = HudAutoHide::new(t0);
+            assert_eq!(
+                tracker.evaluate(playing_state(), t0),
+                HudHideDecision::HideIn(HIDE_AFTER)
+            );
+            assert_eq!(
+                tracker.evaluate(blocked_state, t0 + Duration::from_secs(1)),
+                HudHideDecision::StayVisible
+            );
+            assert_eq!(
+                tracker.evaluate(blocked_state, t0 + Duration::from_secs(30)),
+                HudHideDecision::StayVisible
+            );
+            // Clearing the blocking condition re-arms the idle timer.
+            let cleared_at = t0 + Duration::from_secs(31);
+            assert_eq!(
+                tracker.evaluate(playing_state(), cleared_at),
+                HudHideDecision::HideIn(HIDE_AFTER)
+            );
+            assert_eq!(
+                tracker.evaluate(playing_state(), cleared_at + HIDE_AFTER),
+                HudHideDecision::HideNow
+            );
+        }
+    }
+
+    #[test]
+    fn hud_activity_resets_timer_and_leaving_bar_shortens_deadline() {
+        let t0 = Instant::now();
+        let mut tracker = HudAutoHide::new(t0);
+        let hovered = HudHideState {
+            bar_hovered: true,
+            ..playing_state()
+        };
+
+        assert_eq!(
+            tracker.evaluate(hovered, t0),
+            HudHideDecision::HideIn(HOVER_HIDE_AFTER)
+        );
+
+        // Activity at t0 + 1s restarts the 4 s hover timer.
+        tracker.record_activity(t0 + Duration::from_secs(1));
+        assert_eq!(
+            tracker.evaluate(hovered, t0 + Duration::from_secs(2)),
+            HudHideDecision::HideIn(HOVER_HIDE_AFTER - Duration::from_secs(1))
+        );
+
+        // Pointer leaves the bar (e.g. leaves window) at t0 + 2s: deadline drops
+        // to the shorter normal timeout relative to last activity (1 s left).
+        assert_eq!(
+            tracker.evaluate(playing_state(), t0 + Duration::from_secs(2)),
+            HudHideDecision::HideIn(HIDE_AFTER - Duration::from_secs(1))
+        );
+        // Leaving the bar after already idling >= HIDE_AFTER hides immediately.
+        assert_eq!(
+            tracker.evaluate(playing_state(), t0 + Duration::from_secs(1) + HIDE_AFTER),
+            HudHideDecision::HideNow
+        );
     }
 }
