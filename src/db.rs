@@ -1123,6 +1123,7 @@ fn setting_entries(s: &Settings) -> Result<Vec<(&'static str, String)>> {
         ),
         ("manga_image_fit", s.manga_image_fit.as_str().to_string()),
         ("manga_strip_gap", flag(s.manga_strip_gap)),
+        ("manga_latest_two_cols", flag(s.manga_latest_two_cols)),
     ])
 }
 
@@ -1165,6 +1166,7 @@ fn apply_setting(s: &mut Settings, key: &str, value: String) {
         "manga_reading_direction" => set(&mut s.manga_reading_direction, &value),
         "manga_image_fit" => set(&mut s.manga_image_fit, &value),
         "manga_strip_gap" => set(&mut s.manga_strip_gap, &value),
+        "manga_latest_two_cols" => set(&mut s.manga_latest_two_cols, &value),
         _ => {}
     }
 }
@@ -1877,6 +1879,7 @@ mod tests {
             manga_reading_direction: crate::model::ReadingDirection::Rtl,
             manga_image_fit: crate::model::ImageFit::Width,
             manga_strip_gap: false,
+            manga_latest_two_cols: false,
         };
         db.save_settings(&custom).unwrap();
         assert_eq!(db.load_settings().unwrap(), custom);
@@ -1977,6 +1980,7 @@ mod tests {
         );
         assert_eq!(defaults.manga_image_fit, crate::model::ImageFit::Height);
         assert!(defaults.manga_strip_gap);
+        assert!(defaults.manga_latest_two_cols);
 
         let custom = Settings {
             manga_language: "es-la".into(),
@@ -1985,6 +1989,7 @@ mod tests {
             manga_reading_direction: crate::model::ReadingDirection::Rtl,
             manga_image_fit: crate::model::ImageFit::Width,
             manga_strip_gap: false,
+            manga_latest_two_cols: false,
             ..Settings::default()
         };
         db.save_settings(&custom).unwrap();
@@ -1992,6 +1997,7 @@ mod tests {
         assert_eq!(loaded.manga_language, "es-la");
         assert!(loaded.manga_data_saver);
         assert_eq!(loaded.manga_reader_mode, crate::model::ReaderMode::Scroll);
+        assert!(!loaded.manga_latest_two_cols);
         assert_eq!(
             loaded.manga_reading_direction,
             crate::model::ReadingDirection::Rtl

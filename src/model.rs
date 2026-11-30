@@ -480,6 +480,8 @@ pub struct Settings {
     pub manga_image_fit: ImageFit,
     /// Add vertical spacing between pages in Long strip mode (default on).
     pub manga_strip_gap: bool,
+    /// Show the Latest updates grid on the Manga page in 2 columns (default) or 1 column.
+    pub manga_latest_two_cols: bool,
 }
 
 impl Default for Settings {
@@ -508,6 +510,7 @@ impl Default for Settings {
             manga_reading_direction: ReadingDirection::Ltr,
             manga_image_fit: ImageFit::Height,
             manga_strip_gap: true,
+            manga_latest_two_cols: true,
         }
     }
 }

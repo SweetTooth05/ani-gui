@@ -34,6 +34,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   episodes panel, or switching episodes) and reappear on pointer movement or
   any key press.
 
+### Changed
+- **Manga browse & series pages**: redesigned the Manga browse page with
+  **Continue reading**, **Hot updates**, tabbed **Popular** (This month / This
+  year / All time), **Recently added**, and a **Latest updates** grid with a
+  persisted 1/2-column toggle and **Load more**; redesigned series pages into a
+  responsive two-column layout with metadata sidebar, collapsible associated
+  names, newest-first chapters with sort toggle and `NEW` / `Last read` badges;
+  excluded external publisher-site chapters so every listed chapter opens in-app.
+
 ## [0.0.3] — 2026-11-28
 
 ### Added

@@ -2,8 +2,27 @@
 
 ani-gui includes a built-in manga browser and reader powered by
 [MangaDex](https://mangadex.org/). Open **Manga** in the sidebar to browse
-popular titles, search MangaDex, and pick up where you left off from the
-**Continue reading** row.
+MangaDex, search titles, and read every listed chapter inside the app.
+
+## Browsing and series pages
+
+- **Browse page:** keep the search bar on top to jump straight to MangaDex
+  search results. Without a query, the page shows:
+  1. **Continue reading** — titles with saved local progress (click the cover
+     or title for the series page, or click `Ch. N` to resume in the reader).
+  2. **Hot updates** — popular titles that recently received new chapters.
+  3. **Popular** — switchable between **This month**, **This year**, and
+     **All time**.
+  4. **Recently added** — newly added titles with available chapters.
+  5. **Latest updates** — newest chapter releases with a persisted **1 column /
+     2 columns** layout toggle and **Load more** paging. Clicking a chapter
+     label opens it directly in the reader.
+- **Series page:** responsive two-column layout with the cover and metadata
+  sidebar (authors, tags, type derived from original language, status, release
+  year, and content rating) alongside the title, collapsible **Associated
+  names**, expandable description, **Read from start** / **Continue** buttons,
+  and a chapter list defaulting to newest first with a **Newest / Oldest** sort
+  toggle, `NEW` and `Last read` badges, and **Show all chapters**.
 
 ## Reading styles and preferences
 
@@ -68,15 +87,19 @@ mode, clicking the middle third of the page also toggles the top bar.
 | `→` / `←` | Next / previous readable chapter (swapped in RTL) |
 | `Esc` | Close open picker/popover, then save progress and leave the reader |
 
-## Languages and publisher chapters
+## Languages, data saver and in-app chapters
 
 - **Languages:** pick a chapter translation language on any manga title page
   (`en`, `ja`, `es-la`, `pt-br`, `fr`, `de`, `it`, `ru`, `id`, `vi`, `zh`,
-  `ko`). Your choice is remembered.
-- **Publisher chapters:** chapters hosted externally by an official publisher
-  are marked *Opens on the publisher's site* and open in your web browser
-  (`https://` links only) instead of the reader. Prev/next chapter navigation
-  and the chapter picker skip unreadable chapters automatically.
+  `ko`). Your choice is remembered and used for browse sections and chapter
+  lists.
+- **Data saver:** toggle **Data saver** in the reader's settings popover (or Settings → Manga) to use
+  MangaDex's smaller compressed page images. Switching reloads the current
+  chapter in place without losing your page.
+- **In-app only:** ani-gui excludes external publisher-site chapters, empty
+  chapters and future-scheduled chapters (`includeExternalUrl=0`,
+  `includeEmptyPages=0`, `includeFuturePublishAt=0`) and filters unreadable
+  chapters defensively, so the Manga section never opens an external browser.
 - **Progress:** your current chapter and page are saved locally in SQLite on
   every page turn (Single page), shortly after scrolling stops (Long strip),
   and when leaving the reader or quitting the app.
