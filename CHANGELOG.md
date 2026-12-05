@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5] — 2026-12-05
+
+### Fixed
+- Audio no longer drops out after skipping forward or back (or stays silent
+  after a quick second skip) on episodes whose stream carries audio as a
+  separate track. Skips now land exactly where asked, and more of what was
+  already played stays buffered so seeking back is instant.
+- Scrolling sideways over a shelf no longer also scrolls the page down; every
+  scrollable area now scrolls only along its own direction.
+
 ## [0.0.4] — 2026-11-30
 
 ### Added
