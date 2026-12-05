@@ -1269,7 +1269,7 @@ impl PlayerView {
         let id = cx.entity_id();
         cx.spawn(async move |_, cx| {
             saved.await;
-            root.update(cx, |root, cx| root.close_player(id, cx)).ok();
+            root.update(cx, |root, cx| root.close_page(id, cx)).ok();
         })
         .detach();
     }

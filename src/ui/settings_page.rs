@@ -22,6 +22,7 @@ use crate::ui::accounts::AccountsSection;
 use crate::ui::components::button::{ButtonKind, button, segmented};
 use crate::ui::components::chip::{ChipState, icon_chip};
 use crate::ui::components::icon::icon;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::components::text_input::{Changed, TextInput};
 use crate::ui::components::toast;
 use crate::ui::files::{display_path, open_folder};
@@ -888,6 +889,7 @@ impl Render for SettingsPage {
             .id("settings")
             .size_full()
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .child(
                 div()

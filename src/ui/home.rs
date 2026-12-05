@@ -19,6 +19,7 @@ use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::image::{remote_image, rounded_image, shimmer};
 use crate::ui::components::poster::{episode_card, poster_card};
 use crate::ui::components::row::row;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::components::toast;
 use crate::ui::metadata::CardMeta;
 use crate::ui::theme;
@@ -869,16 +870,16 @@ impl HomePage {
                     window.refresh();
                 })
         };
-        let mut strip = div()
+        let strip = div()
             .id(ElementId::Name(id.into()))
             .flex()
             .gap(px(18.))
             .px(theme::gutter())
             .pb(px(4.))
             .overflow_x_scroll()
+            .axis_locked()
             .track_scroll(scroll)
             .children(children);
-        strip.style().restrict_scroll_to_axis = Some(true);
         div()
             .flex()
             .flex_col()
@@ -1136,13 +1137,13 @@ impl Render for HomePage {
                 )
                 .into_any_element()
         };
-        let mut page = div()
+        let page = div()
             .id("home")
             .size_full()
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .child(body);
-        page.style().restrict_scroll_to_axis = Some(true);
         if let Some(t) = trace_start {
             crate::app::trace_span("home.render", t.elapsed());
         }

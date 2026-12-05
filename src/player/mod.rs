@@ -549,6 +549,16 @@ fn init(api: &Api, mpv: *mut MpvHandle, hwdec: &CStr) -> Result<RenderCtx, Playe
         (c"vo", c"libmpv"),
         (c"hwdec", hwdec),
         (c"keep-open", c"yes"),
+        // Exact seeks for relative jumps too. A keyframe seek snaps video
+        // back to its keyframe while an external `audio-file` track seeks to
+        // the exact target, so audio stayed silent until video caught up
+        // (seconds with sparse keyframes, forever if seeking again first).
+        // Seeks inside the demuxer cache still restart in well under 0.1 s.
+        (c"hr-seek", c"yes"),
+        // mpv already prefills ahead (`demuxer-max-bytes`, 150 MiB); keep
+        // more of what was played (default 50 MiB, ~75 s of 1080p) so
+        // seeking back stays in memory instead of refetching segments.
+        (c"demuxer-max-back-bytes", c"100MiB"),
         // Prefer English when falling back to embedded/multi-track subtitles;
         // external `--sub-file` tracks still take precedence automatically.
         (c"slang", c"en,eng,english"),
@@ -1415,6 +1425,87 @@ mod tests {
         assert_eq!(chapters[2].title, "Ending");
         player.stop();
         assert!(player.chapters().is_empty());
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Video with keyframes 10 s apart plus a separate audio file, as
+    /// providers with an HLS audio rendition hand out, or `None` without ffmpeg.
+    fn split_av_clip(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+        let video = dir.join("v.mp4");
+        let audio = dir.join("a.m4a");
+        let run = |args: &[&str], out: &Path| {
+            Command::new("ffmpeg")
+                .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+                .args(args)
+                .arg("-y")
+                .arg(out)
+                .stdin(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        (run(
+            &[
+                "testsrc=size=160x120:rate=25",
+                "-t",
+                "30",
+                "-g",
+                "250",
+                "-an",
+            ],
+            &video,
+        ) && run(&["sine=frequency=440", "-t", "30"], &audio))
+        .then_some((video, audio))
+    }
+
+    #[test]
+    fn relative_seek_back_keeps_external_audio() {
+        let dir = std::env::temp_dir().join(format!("ani-gui-player-seek-{}", std::process::id()));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let Some((video, audio)) = split_av_clip(&dir) else {
+            eprintln!("skipping: ffmpeg is not available to generate test clips");
+            return;
+        };
+        let Some(player) = test_player() else { return };
+        // A real device may be missing; the null output still decodes audio.
+        player.shared.set_property("ao", "null").expect("ao=null");
+        let stream = Stream {
+            url: video.to_string_lossy().into_owned(),
+            referrer: None,
+            audio_file: Some(audio.to_string_lossy().into_owned()),
+            sub_file: None,
+            title: None,
+        };
+        player.load(&stream, 0.0).expect("load");
+        assert!(
+            wait_for(Duration::from_secs(5), || player.state().time_pos > 0.5),
+            "playback did not start"
+        );
+        player.seek_relative(12.0);
+        assert!(
+            wait_for(Duration::from_secs(5), || player.state().time_pos > 12.0),
+            "forward seek did not land: {}",
+            player.state().time_pos
+        );
+        let before = player.state().time_pos;
+        player.seek_relative(-3.0);
+        // A keyframe seek would snap video back to 10 s while the audio file
+        // seeks to the exact target, leaving seconds of silence.
+        let audio_near = || {
+            let t = player.state().time_pos;
+            player
+                .property_string("audio-pts")
+                .and_then(|a| a.parse::<f64>().ok())
+                .is_some_and(|a| (a - t).abs() < 0.5 && (t - (before - 3.0)).abs() < 1.0)
+        };
+        assert!(
+            wait_for(Duration::from_secs(2), audio_near),
+            "no audio after seeking back: time_pos={} audio-pts={:?}",
+            player.state().time_pos,
+            player.property_string("audio-pts")
+        );
         drop(player);
         let _ = std::fs::remove_dir_all(&dir);
     }

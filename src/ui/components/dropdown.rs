@@ -15,6 +15,7 @@ use gpui::{
 
 use crate::ui::components::chip::{negative, negative_alpha, positive, positive_alpha};
 use crate::ui::components::icon::icon;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::theme;
 
 pub const TRIGGER_HEIGHT: f32 = 32.;
@@ -549,6 +550,7 @@ impl RenderOnce for Dropdown {
                     .gap(px(2.))
                     .max_h(px(MENU_MAX_HEIGHT))
                     .overflow_y_scroll()
+                    .axis_locked()
                     .children(rows),
             );
 

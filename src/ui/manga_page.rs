@@ -21,6 +21,7 @@ use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::icon::icon;
 use crate::ui::components::image::{rounded_image, shimmer};
 use crate::ui::components::poster::poster_card;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::components::text_input::{Changed, TextInput};
 use crate::ui::manga_title::{
     NEW_BROWSE_WINDOW_SECS, capitalize_word, format_chapter_label, format_relative_time,
@@ -690,16 +691,16 @@ impl MangaPage {
         scroll: &ScrollHandle,
         cards: impl IntoIterator<Item = AnyElement>,
     ) -> AnyElement {
-        let mut strip = div()
+        let strip = div()
             .id(id)
             .flex()
             .gap(px(18.))
             .px(theme::gutter())
             .pb(px(4.))
             .overflow_x_scroll()
+            .axis_locked()
             .track_scroll(scroll)
             .children(cards);
-        strip.style().restrict_scroll_to_axis = Some(true);
         strip.into_any_element()
     }
 
@@ -1858,6 +1859,7 @@ impl Render for MangaPage {
             .id("manga-page")
             .size_full()
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .pb(px(56.))
             .child(header)

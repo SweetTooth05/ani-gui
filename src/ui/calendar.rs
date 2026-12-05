@@ -12,6 +12,7 @@ use crate::model::{Airing, ClockFormat};
 use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::icon::icon;
 use crate::ui::components::image::rounded_image;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::metadata::score_label;
 use crate::ui::theme;
 use crate::ui::view_models::{format_label, media_title};
@@ -423,6 +424,7 @@ impl Render for CalendarPage {
             .id("calendar")
             .size_full()
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .child(
                 div()

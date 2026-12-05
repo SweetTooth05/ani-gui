@@ -495,7 +495,7 @@ impl Root {
     }
 
     /// Returns to the previous page, if any. The player saves its progress
-    /// first and then calls `close_player`.
+    /// first and then calls `close_page`.
     pub fn back(&mut self, cx: &mut Context<Self>) {
         match self.stack.last().map(|e| &e.page) {
             Some(Page::Player(player)) => {
@@ -512,10 +512,11 @@ impl Root {
         self.pop(cx);
     }
 
-    /// Leaves the player page `id` if it is still the current page.
-    pub fn close_player(&mut self, id: EntityId, cx: &mut Context<Self>) {
-        let current = self.stack.last().map(|e| &e.page);
-        if matches!(current, Some(Page::Player(player)) if player.entity_id() == id) {
+    /// Leaves page `id` if it is still the current page. Pages leaving on
+    /// their own (the player, the manga reader) use this instead of `back`,
+    /// which would update them again while they are mid-update and panic.
+    pub fn close_page(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if self.is_current(id) {
             self.pop(cx);
         }
     }

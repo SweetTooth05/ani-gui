@@ -19,6 +19,7 @@ use crate::ui::calendar::local_offset;
 use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::icon::brand_mark;
 use crate::ui::components::poster::poster_card;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::components::your_list::progress_label;
 use crate::ui::metadata::CardMeta;
 use crate::ui::theme;
@@ -353,6 +354,7 @@ impl Render for MyListPage {
             .id("my-list")
             .size_full()
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .child(
                 div()

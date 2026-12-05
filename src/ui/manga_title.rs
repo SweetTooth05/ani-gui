@@ -18,6 +18,7 @@ use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::dropdown::dropdown;
 use crate::ui::components::icon::icon;
 use crate::ui::components::image::{rounded_image, shimmer};
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::theme;
 
 const LEFT_COL_W: f32 = 240.;
@@ -1345,6 +1346,7 @@ impl Render for MangaTitlePage {
             .id("manga-title-page")
             .size_full()
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .child(self.render_back_bar(cx))
             .child(div().px(theme::gutter()).pb(px(72.)).child(content))
