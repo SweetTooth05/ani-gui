@@ -26,6 +26,7 @@ use crate::paths;
 use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::icon::icon;
 use crate::ui::components::image::shimmer;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::manga_title::format_chapter_heading;
 use crate::ui::theme;
 
@@ -1228,9 +1229,16 @@ impl MangaReader {
         }
     }
 
+    /// Saves progress and returns to the previous page. The pop is deferred
+    /// until this update ends: `Root::back` updates the reader again, and
+    /// gpui panics (killing the app) on a nested update of the same entity.
     fn leave(&mut self, cx: &mut Context<Self>) {
         self.save_progress_now(cx);
-        self.root.update(cx, |root, cx| root.back(cx)).ok();
+        let root = self.root.clone();
+        let id = cx.entity_id();
+        cx.defer(move |cx| {
+            root.update(cx, |root, cx| root.close_page(id, cx)).ok();
+        });
     }
 
     fn scroll_gap(&self) -> f32 {
@@ -2022,6 +2030,7 @@ impl MangaReader {
                 .size_full()
                 .bg(rgb(STAGE_BG))
                 .overflow_y_scroll()
+                .axis_locked()
                 .track_scroll(&self.page_scroll)
                 .on_mouse_up(
                     MouseButton::Left,
@@ -2113,6 +2122,7 @@ impl MangaReader {
             .size_full()
             .bg(rgb(STAGE_BG))
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .child(strip)
             .into_any_element()

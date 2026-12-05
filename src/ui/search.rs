@@ -25,6 +25,7 @@ use crate::ui::components::button::{ButtonKind, button, segmented};
 use crate::ui::components::chip::{ChipState, filter_pill, icon_chip};
 use crate::ui::components::dropdown::{Dropdown, TriState, dropdown};
 use crate::ui::components::poster::poster_card;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::components::text_input::{Changed, TextInput};
 use crate::ui::metadata::CardMeta;
 use crate::ui::theme;
@@ -1304,6 +1305,7 @@ impl Render for SearchPage {
             .id("search")
             .size_full()
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .capture_key_down(cx.listener(|page, ev: &KeyDownEvent, _, cx| {
                 if page.open_menu.is_some() && ev.keystroke.key == "escape" {

@@ -19,6 +19,7 @@ use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::icon::brand_mark;
 use crate::ui::components::image::rounded_image;
 use crate::ui::components::poster::ui_progress_bar;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::components::toast;
 use crate::ui::files::{display_path, open_folder};
 use crate::ui::theme;
@@ -530,6 +531,7 @@ impl Render for DownloadsPage {
             .id("downloads")
             .size_full()
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .child(
                 div()

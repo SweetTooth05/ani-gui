@@ -3,6 +3,7 @@ use gpui::{
     prelude::*, px,
 };
 
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::theme;
 
 /// A titled row of cards that scrolls sideways: by touchpad, or a page at a
@@ -37,16 +38,16 @@ pub fn row(
                 window.refresh();
             })
     };
-    let mut strip = div()
+    let strip = div()
         .id(ElementId::Name(id.clone()))
         .flex()
         .gap(px(18.))
         .px(theme::gutter())
         .pb(px(4.))
         .overflow_x_scroll()
+        .axis_locked()
         .track_scroll(scroll)
         .children(cards);
-    strip.style().restrict_scroll_to_axis = Some(true);
     div()
         .flex()
         .flex_col()

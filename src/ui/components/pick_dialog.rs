@@ -5,6 +5,7 @@ use gpui::{
 };
 
 use crate::ui::components::button::{ButtonKind, button};
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::theme;
 
 pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -78,6 +79,7 @@ pub fn pick_dialog(
                         .flex_col()
                         .gap(px(6.))
                         .overflow_y_scroll()
+                        .axis_locked()
                         .children(candidates.iter().enumerate().map(|(i, c)| {
                             let (chosen, on_choose) = (c.clone(), on_choose.clone());
                             div()

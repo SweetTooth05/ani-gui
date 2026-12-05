@@ -20,6 +20,7 @@ use crate::ui::components::button::{ButtonKind, button};
 use crate::ui::components::icon::brand_mark;
 use crate::ui::components::image::shimmer;
 use crate::ui::components::poster::poster_card;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::home;
 use crate::ui::metadata::CardMeta;
 use crate::ui::theme;
@@ -312,15 +313,14 @@ impl Render for ForYouPage {
             .pb(px(64.))
             .child(self.render_body(window, cx));
 
-        let mut page = div()
+        div()
             .id("for-you-page")
             .size_full()
             .overflow_y_scroll()
+            .axis_locked()
             .track_scroll(&self.scroll)
             .child(header)
-            .child(body);
-        page.style().restrict_scroll_to_axis = Some(true);
-        page
+            .child(body)
     }
 }
 

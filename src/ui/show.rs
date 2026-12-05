@@ -21,6 +21,7 @@ use crate::ui::components::icon::icon;
 use crate::ui::components::image::{remote_image, rounded_image};
 use crate::ui::components::pick_dialog::pick_dialog;
 use crate::ui::components::poster::progress_bar;
+use crate::ui::components::scroll::AxisLocked;
 use crate::ui::components::text_input::TextInput;
 use crate::ui::components::toast;
 use crate::ui::components::your_list::YourList;
@@ -1477,6 +1478,7 @@ impl Render for ShowPage {
                     .id("show")
                     .size_full()
                     .overflow_y_scroll()
+                    .axis_locked()
                     .track_scroll(&self.scroll)
                     .child(content),
             )
